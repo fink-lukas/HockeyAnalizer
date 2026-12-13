@@ -52,7 +52,8 @@ def evaluate_calibration_health(
     teleport_spikes = np.zeros(n, dtype=int)
     active_tracks = np.zeros(n, dtype=int)
 
-    stride = max(1, int(round(fps * 0.12)))
+    stride = max(2, int(round(fps * 0.20)))
+    acc_stride = max(3, int(round(fps * 0.25)))
     for (_, _), seq in by_track_seg.items():
         seq.sort(key=lambda item: item.frame_idx)
         m = len(seq)
@@ -65,24 +66,24 @@ def evaluate_calibration_health(
                 df1 = f - seq[i - 1].frame_idx
                 if df1 == 1:
                     step_m = float(np.hypot(seq[i].x_m - seq[i - 1].x_m, seq[i].y_m - seq[i - 1].y_m))
-                    if step_m > max(1.1, 14.5 * dt):  # > 52 km/h single-frame jump
+                    if step_m > max(1.35, 16.0 * dt):  # true single-frame teleport (> 57 km/h)
                         teleport_spikes[f] += 1
             j0 = max(0, i - stride)
             j1 = min(m - 1, i + stride)
             if j1 > j0:
                 df = seq[j1].frame_idx - seq[j0].frame_idx
-                if 0 < df <= int(fps * 0.6):
+                if stride <= df <= int(fps * 0.8):
                     spd_mps = float(np.hypot(seq[j1].x_m - seq[j0].x_m, seq[j1].y_m - seq[j0].y_m)) / (df * dt)
-                    if spd_mps * 3.6 > 40.5:
+                    if spd_mps * 3.6 > 42.0:
                         speed_spikes[f] += 1
-            if 0 < i < m - 1:
-                df_a = seq[i].frame_idx - seq[i - 1].frame_idx
-                df_b = seq[i + 1].frame_idx - seq[i].frame_idx
-                if 0 < df_a <= 3 and 0 < df_b <= 3:
-                    v0 = np.array([seq[i].x_m - seq[i - 1].x_m, seq[i].y_m - seq[i - 1].y_m]) / (df_a * dt)
-                    v1 = np.array([seq[i + 1].x_m - seq[i].x_m, seq[i + 1].y_m - seq[i].y_m]) / (df_b * dt)
+            if i >= acc_stride and i + acc_stride < m:
+                df_a = seq[i].frame_idx - seq[i - acc_stride].frame_idx
+                df_b = seq[i + acc_stride].frame_idx - seq[i].frame_idx
+                if 0 < df_a <= int(fps * 0.6) and 0 < df_b <= int(fps * 0.6):
+                    v0 = np.array([seq[i].x_m - seq[i - acc_stride].x_m, seq[i].y_m - seq[i - acc_stride].y_m]) / (df_a * dt)
+                    v1 = np.array([seq[i + acc_stride].x_m - seq[i].x_m, seq[i + acc_stride].y_m - seq[i].y_m]) / (df_b * dt)
                     acc = float(np.linalg.norm(v1 - v0)) / (0.5 * (df_a + df_b) * dt)
-                    if acc > 26.0:
+                    if acc > 24.0:
                         accel_spikes[f] += 1
 
     # Compute distance (in seconds) from each frame to nearest verified anchor in the same segment
