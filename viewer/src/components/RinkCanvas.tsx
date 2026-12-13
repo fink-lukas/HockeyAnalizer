@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
+import { IIHF_SNAP_LANDMARKS, snapToLandmark } from "../landmarks";
 import {
+  AnchorPoint,
   ClipOverrides,
   DrawTool,
   FrameData,
@@ -26,6 +28,10 @@ interface RinkCanvasProps {
   drawColor: string;
   shapes: TelestrationShape[];
   onAddShape: (shape: TelestrationShape) => void;
+  calibrating?: boolean;
+  awaitingRinkClick?: boolean;
+  draftPoints?: AnchorPoint[];
+  onClickRinkLandmark?: (rinkX: number, rinkY: number, label: string) => void;
 }
 
 const PAD = 22;
@@ -77,9 +83,14 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   drawColor,
   shapes,
   onAddShape,
+  calibrating = false,
+  awaitingRinkClick = false,
+  draftPoints = [],
+  onClickRinkLandmark,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [draftShape, setDraftShape] = useState<TelestrationShape | null>(null);
+  const [hoverSnap, setHoverSnap] = useState<{ x: number; y: number; label: string } | null>(null);
 
   const getEffectiveTeam = (p: PlayerFrame): TeamKey => {
     const ov = overrides.team_overrides[String(p.id)];
@@ -100,6 +111,13 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = clientToRink(e);
+    if (calibrating) {
+      if (awaitingRinkClick && onClickRinkLandmark) {
+        const snapped = snapToLandmark(pt.x, pt.y, 2.2);
+        onClickRinkLandmark(snapped.x, snapped.y, snapped.label);
+      }
+      return;
+    }
     if (drawTool === "select") {
       const frame = frames[currentFrameIdx];
       if (!frame || !frame.valid) return;
@@ -127,6 +145,16 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (calibrating) {
+      if (awaitingRinkClick) {
+        const pt = clientToRink(e);
+        const snapped = snapToLandmark(pt.x, pt.y, 2.2);
+        setHoverSnap({ x: snapped.x, y: snapped.y, label: snapped.label });
+      } else {
+        setHoverSnap(null);
+      }
+      return;
+    }
     if (!draftShape) return;
     const pt = clientToRink(e);
     setDraftShape((prev) => {
@@ -554,9 +582,61 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
 
     // Crisp outer rink boards outline
     drawRoundedRinkPath(ctx, PAD, PAD, drawW, drawH, rPx);
-    ctx.strokeStyle = "#334155";
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = calibrating && awaitingRinkClick ? "#38bdf8" : "#334155";
+    ctx.lineWidth = calibrating && awaitingRinkClick ? 3.5 : 3;
     ctx.stroke();
+
+    // Calibration Mode: show snappable IIHF landmark targets + placed anchor pins
+    if (calibrating) {
+      for (const lm of IIHF_SNAP_LANDMARKS) {
+        ctx.beginPath();
+        ctx.arc(mx(lm.x), my(lm.y), 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(14, 165, 233, 0.25)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(2, 132, 199, 0.75)";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+
+      if (hoverSnap && awaitingRinkClick) {
+        const hx = mx(hoverSnap.x);
+        const hy = my(hoverSnap.y);
+        ctx.beginPath();
+        ctx.arc(hx, hy, 10, 0, Math.PI * 2);
+        ctx.strokeStyle = "#f97316";
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+        const tw = Math.min(220, hoverSnap.label.length * 6.8 + 14);
+        const bx = Math.max(8, Math.min(W - tw - 8, hx - tw / 2));
+        const by = hy > 36 ? hy - 28 : hy + 14;
+        ctx.fillRect(bx, by, tw, 20);
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "600 11px Inter, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(hoverSnap.label, bx + tw / 2, by + 10);
+      }
+
+      draftPoints.forEach((pt, i) => {
+        const px = mx(pt.rink_x);
+        const py = my(pt.rink_y);
+        ctx.beginPath();
+        ctx.arc(px, py, 8, 0, Math.PI * 2);
+        ctx.fillStyle = "#38bdf8";
+        ctx.fill();
+        ctx.strokeStyle = "#04131d";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.fillStyle = "#04131d";
+        ctx.font = "800 10px Inter, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(i + 1), px, py + 0.5);
+      });
+    }
   }, [
     rink,
     frames,
@@ -571,16 +651,29 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
     showRefs,
     shapes,
     draftShape,
+    calibrating,
+    awaitingRinkClick,
+    draftPoints,
+    hoverSnap,
   ]);
 
   return (
     <div className="rink-canvas-wrap">
       <canvas
         ref={canvasRef}
-        style={{ cursor: drawTool === "select" ? "pointer" : "crosshair" }}
+        style={{
+          cursor: calibrating
+            ? awaitingRinkClick
+              ? "crosshair"
+              : "default"
+            : drawTool === "select"
+            ? "pointer"
+            : "crosshair",
+        }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerLeave={() => setHoverSnap(null)}
       />
     </div>
   );

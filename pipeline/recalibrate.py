@@ -1,0 +1,322 @@
+"""Sub-second recalibration from cached detections & camera motion using user manual anchor keyframes."""
+
+from __future__ import annotations
+
+import json
+import pickle
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from pipeline.homography import (
+    FrameHomography,
+    ManualAnchor,
+    project_points,
+    stabilize_homographies_globally,
+)
+from pipeline.physics import evaluate_calibration_health
+from pipeline.puck import PuckObservation, build_puck_trajectory
+from pipeline.rink_template import IIHF_RINK, is_inside_rink, rink_zone
+from pipeline.tracking import (
+    TrackDetection,
+    classify_teams_whole_clip,
+    smooth_player_trajectories,
+)
+
+CACHE_FILENAME = "pipeline_cache.pkl"
+ANCHORS_FILENAME = "anchors.json"
+
+
+def _measure_homography_jitter_cm(
+    homographies: list[FrameHomography], img_w: int, img_h: int
+) -> float:
+    pts = []
+    center_px = np.array([[img_w * 0.5, img_h * 0.55]], dtype=np.float64)
+    for i in range(1, len(homographies) - 1):
+        h0, h1, h2 = homographies[i - 1], homographies[i], homographies[i + 1]
+        if (
+            h0.valid
+            and h1.valid
+            and h2.valid
+            and h0.segment_id == h1.segment_id == h2.segment_id
+            and h0.H_img_to_rink is not None
+            and h1.H_img_to_rink is not None
+            and h2.H_img_to_rink is not None
+        ):
+            p0 = project_points(h0.H_img_to_rink, center_px)[0]
+            p1 = project_points(h1.H_img_to_rink, center_px)[0]
+            p2 = project_points(h2.H_img_to_rink, center_px)[0]
+            pts.append(float(np.linalg.norm(p2 - 2.0 * p1 + p0)) * 100.0)
+    return round(float(np.median(pts)), 2) if pts else 0.0
+
+
+def load_manual_anchors(out_dir: Path) -> list[ManualAnchor]:
+    anchors_file = out_dir / ANCHORS_FILENAME
+    if not anchors_file.exists():
+        return []
+    raw = json.loads(anchors_file.read_text(encoding="utf-8"))
+    out: list[ManualAnchor] = []
+    for item in raw:
+        pairs = [
+            (float(p["img_x"]), float(p["img_y"]), float(p["rink_x"]), float(p["rink_y"]))
+            for p in item.get("points", [])
+        ]
+        if len(pairs) >= 4:
+            out.append(ManualAnchor(frame_idx=int(item["frame"]), correspondences=pairs))
+    return out
+
+
+def save_manual_anchors(out_dir: Path, anchors_raw: list[dict[str, Any]]) -> None:
+    anchors_file = out_dir / ANCHORS_FILENAME
+    anchors_file.write_text(json.dumps(anchors_raw, indent=2), encoding="utf-8")
+
+
+def build_tracks_payload_from_cache(
+    out_dir: Path,
+    cache: dict[str, Any],
+    manual_anchors: list[ManualAnchor] | None = None,
+    processing_time_s: float = 0.0,
+) -> dict[str, Any]:
+    """Solve stabilized homographies, project cached detections, score physics health, and write tracks.json."""
+    t0 = time.time()
+    fps: float = cache["fps"]
+    img_w: int = cache["width"]
+    img_h: int = cache["height"]
+    actual_frames: int = cache["actual_frames"]
+    raw_homographies: list[FrameHomography] = cache["raw_homographies"]
+    inter_M: dict[int, np.ndarray] = cache["inter_M"]
+    scene_cuts: set[int] = cache["scene_cuts"]
+    raw_dets_by_frame: dict[int, list[dict[str, Any]]] = cache["raw_dets_by_frame"]
+    player_boxes_by_frame: dict[int, list[list[float]]] = cache["player_boxes_by_frame"]
+    raw_jersey_samples: dict[int, list[tuple[np.ndarray, np.ndarray]]] = cache["raw_jersey_samples"]
+
+    anchors = manual_anchors if manual_anchors is not None else load_manual_anchors(out_dir)
+    manual_frames = {a.frame_idx for a in anchors}
+
+    raw_jitter_cm = _measure_homography_jitter_cm(
+        [
+            FrameHomography(
+                fh.frame_idx,
+                fh.valid,
+                0,
+                fh.H_img_to_rink,
+                fh.H_rink_to_img,
+                fh.reproj_err_px,
+                fh.num_keypoints,
+                fh.num_inliers,
+            )
+            for fh in raw_homographies
+        ],
+        img_w,
+        img_h,
+    )
+
+    smoothed_homographies = stabilize_homographies_globally(
+        raw_homographies,
+        inter_M,
+        scene_cuts,
+        player_boxes_by_frame,
+        img_w,
+        img_h,
+        fps=fps,
+        spec=IIHF_RINK,
+        manual_anchors=anchors,
+    )
+    stab_jitter_cm = _measure_homography_jitter_cm(smoothed_homographies, img_w, img_h)
+
+    valid_frames = {fh.frame_idx for fh in smoothed_homographies if fh.valid}
+    segment_by_frame = {fh.frame_idx: fh.segment_id for fh in smoothed_homographies if fh.valid}
+    coverage_pct = 100.0 * len(valid_frames) / max(actual_frames, 1)
+
+    all_detections: list[TrackDetection] = []
+    puck_obs_by_frame: dict[int, list[PuckObservation]] = defaultdict(list)
+
+    for f_idx in range(actual_frames):
+        fh = smoothed_homographies[f_idx]
+        if not fh.valid or fh.H_img_to_rink is None:
+            continue
+        for rd in raw_dets_by_frame.get(f_idx, []):
+            x1, y1, x2, y2 = rd["bbox"]
+            if rd["role"] == "puck":
+                px, py = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+                rx, ry = project_points(fh.H_img_to_rink, np.array([px, py]))
+                puck_obs_by_frame[f_idx].append(
+                    PuckObservation(f_idx, float(rx), float(ry), rd["conf"], rd["bbox"])
+                )
+                continue
+
+            skate_x = (x1 + x2) * 0.5
+            skate_y = y2 - 0.03 * (y2 - y1)
+            rx, ry = project_points(fh.H_img_to_rink, np.array([skate_x, skate_y]))
+            if not is_inside_rink(float(rx), float(ry), spec=IIHF_RINK, margin=1.35):
+                continue
+
+            all_detections.append(
+                TrackDetection(
+                    frame_idx=f_idx,
+                    track_id=rd["raw_track_id"],
+                    role=rd["role"],
+                    bbox=rd["bbox"],
+                    conf=rd["conf"],
+                    x_m=float(rx),
+                    y_m=float(ry),
+                    segment_id=fh.segment_id,
+                )
+            )
+
+    teams_meta = classify_teams_whole_clip(all_detections, raw_jersey_samples, spec=IIHF_RINK)
+
+    # Evaluate physics health BEFORE heavy trajectory smoothing so raw homography anomalies are caught!
+    health_list, health_summary = evaluate_calibration_health(
+        smoothed_homographies,
+        all_detections,
+        fps=fps,
+        manual_anchor_frames=manual_frames,
+        spec=IIHF_RINK,
+    )
+
+    smooth_player_trajectories(
+        all_detections,
+        fps=fps,
+        savgol_window=max(7, int(round(fps * 0.35)) | 1),
+        spec=IIHF_RINK,
+    )
+    puck_traj = build_puck_trajectory(
+        puck_obs_by_frame, valid_frames, segment_by_frame, fps=fps, spec=IIHF_RINK
+    )
+
+    dets_by_frame: dict[int, list[TrackDetection]] = defaultdict(list)
+    for d in all_detections:
+        dets_by_frame[d.frame_idx].append(d)
+
+    zone_counts = {"left": 0, "neutral": 0, "right": 0}
+    max_speed_home = 0.0
+    max_speed_away = 0.0
+    reproj_errs = [fh.reproj_err_px for fh in smoothed_homographies if fh.valid and fh.reproj_err_px >= 0]
+
+    for f_idx in valid_frames:
+        f_dets = [d for d in dets_by_frame[f_idx] if d.role == "player"]
+        if f_dets:
+            mean_x = float(np.mean([d.x_m for d in f_dets]))
+            zone_counts[rink_zone(mean_x)] += 1
+        for d in f_dets:
+            if d.team == "home":
+                max_speed_home = max(max_speed_home, d.speed_kmh)
+            elif d.team == "away":
+                max_speed_away = max(max_speed_away, d.speed_kmh)
+
+    total_z = max(1, sum(zone_counts.values()))
+    zone_pct = {k: round(100.0 * v / total_z, 1) for k, v in zone_counts.items()}
+
+    frames_json = []
+    for f_idx in range(actual_frames):
+        fh = smoothed_homographies[f_idx]
+        hlth = health_list[f_idx]
+        players_out = [
+            {
+                "id": d.track_id,
+                "role": d.role,
+                "team": d.team,
+                "x": round(d.x_m, 2),
+                "y": round(d.y_m, 2),
+                "speed_kmh": round(d.speed_kmh, 1),
+                "conf": round(d.conf, 2),
+                "bbox": [round(v, 1) for v in d.bbox],
+            }
+            for d in dets_by_frame[f_idx]
+        ]
+        puck_out = None
+        if f_idx in puck_traj:
+            pk = puck_traj[f_idx]
+            puck_out = {
+                "x": round(pk.x_m, 2),
+                "y": round(pk.y_m, 2),
+                "conf": round(pk.conf, 2),
+                "interpolated": pk.interpolated,
+                "speed_kmh": round(pk.speed_kmh, 1),
+            }
+        h_r2i_flat = (
+            [round(float(v), 6) for v in fh.H_rink_to_img.ravel()]
+            if (fh.valid and fh.H_rink_to_img is not None)
+            else None
+        )
+        frames_json.append(
+            {
+                "frame": f_idx,
+                "t": round(f_idx / fps, 3),
+                "valid": fh.valid,
+                "segment": fh.segment_id,
+                "interpolated_h": fh.interpolated,
+                "manual_anchor": f_idx in manual_frames,
+                "reproj_err_px": round(fh.reproj_err_px, 1) if fh.reproj_err_px >= 0 else None,
+                "H_r2i": h_r2i_flat,
+                "health": {
+                    "score": hlth.score,
+                    "status": hlth.status,
+                    "anomalies": hlth.anomalies,
+                    "reasons": hlth.reasons,
+                },
+                "players": players_out,
+                "puck": puck_out,
+            }
+        )
+
+    solve_ms = round((time.time() - t0) * 1000.0, 1)
+    payload = {
+        "clip_id": out_dir.name,
+        "source_name": cache.get("source_name", out_dir.name),
+        "video_file": "source.mp4",
+        "debug_video_file": "debug.mp4" if (out_dir / "debug.mp4").exists() else None,
+        "has_cache": True,
+        "fps": round(fps, 3),
+        "width": img_w,
+        "height": img_h,
+        "total_frames": actual_frames,
+        "duration_s": round(actual_frames / fps, 2),
+        "rink": {
+            "standard": IIHF_RINK.name,
+            "length_m": IIHF_RINK.length_m,
+            "width_m": IIHF_RINK.width_m,
+            "corner_radius_m": IIHF_RINK.corner_radius_m,
+            "goal_line_m": IIHF_RINK.goal_line_m,
+            "blue_line_m": IIHF_RINK.blue_line_m,
+        },
+        "teams": teams_meta,
+        "summary": {
+            "valid_frames": len(valid_frames),
+            "coverage_pct": round(coverage_pct, 1),
+            "median_reproj_err_px": round(float(np.median(reproj_errs)), 1) if reproj_errs else None,
+            "raw_jitter_cm": raw_jitter_cm,
+            "stabilized_jitter_cm": stab_jitter_cm,
+            "puck_frames": len(puck_traj),
+            "puck_coverage_pct": round(100.0 * len(puck_traj) / max(1, len(valid_frames)), 1),
+            "unique_tracks": len({d.track_id for d in all_detections}),
+            "zone_pct": zone_pct,
+            "max_speed_home_kmh": round(max_speed_home, 1),
+            "max_speed_away_kmh": round(max_speed_away, 1),
+            "processing_time_s": processing_time_s if processing_time_s > 0 else round(solve_ms / 1000.0, 2),
+            "recalibrate_ms": solve_ms,
+            "health": health_summary,
+            "manual_anchor_count": len(anchors),
+        },
+        "frames": frames_json,
+    }
+
+    tracks_path = out_dir / "tracks.json"
+    tracks_path.write_text(json.dumps(payload), encoding="utf-8")
+    return payload
+
+
+def recalibrate_clip(out_dir: Path) -> dict[str, Any]:
+    """Load cached pipeline data and re-solve tracks.json in < 1 second using current anchors.json."""
+    cache_path = out_dir / CACHE_FILENAME
+    if not cache_path.exists():
+        raise FileNotFoundError(
+            f"Clip '{out_dir.name}' was processed before caching was added. Re-run pipeline once to enable instant recalibration."
+        )
+    with cache_path.open("rb") as fp:
+        cache = pickle.load(fp)
+    return build_tracks_payload_from_cache(out_dir, cache)

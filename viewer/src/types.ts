@@ -19,13 +19,23 @@ export interface PuckFrame {
   speed_kmh: number;
 }
 
+export interface FrameHealth {
+  score: number;
+  status: "good" | "warn" | "bad";
+  anomalies: number;
+  reasons: string[];
+}
+
 export interface FrameData {
   frame: number;
   t: number;
   valid: boolean;
   segment: number;
   interpolated_h: boolean;
+  manual_anchor?: boolean;
   reproj_err_px: number | null;
+  H_r2i?: number[] | null; // 9 floats (3x3 row-major) mapping rink meters -> image px
+  health?: FrameHealth;
   players: PlayerFrame[];
   puck: PuckFrame | null;
 }
@@ -45,10 +55,20 @@ export interface TeamMeta {
   raw_color: string;
 }
 
+export interface HealthSummary {
+  good_pct: number;
+  warn_pct: number;
+  bad_pct: number;
+  physics_anomaly_frames: number;
+  issue_count: number;
+}
+
 export interface ClipSummary {
   valid_frames: number;
   coverage_pct: number;
   median_reproj_err_px: number | null;
+  raw_jitter_cm?: number;
+  stabilized_jitter_cm?: number;
   puck_frames: number;
   puck_coverage_pct: number;
   unique_tracks: number;
@@ -56,6 +76,9 @@ export interface ClipSummary {
   max_speed_home_kmh: number;
   max_speed_away_kmh: number;
   processing_time_s: number;
+  recalibrate_ms?: number;
+  health?: HealthSummary;
+  manual_anchor_count?: number;
 }
 
 export interface ClipOverrides {
@@ -65,11 +88,25 @@ export interface ClipOverrides {
   jersey_numbers: Record<string, string>;
 }
 
+export interface AnchorPoint {
+  img_x: number;
+  img_y: number;
+  rink_x: number;
+  rink_y: number;
+  label?: string;
+}
+
+export interface SavedManualAnchor {
+  frame: number;
+  points: AnchorPoint[];
+}
+
 export interface TracksPayload {
   clip_id: string;
   source_name: string;
   video_file: string;
   debug_video_file: string | null;
+  has_cache?: boolean;
   fps: number;
   width: number;
   height: number;
@@ -84,6 +121,7 @@ export interface TracksPayload {
   summary: ClipSummary;
   frames: FrameData[];
   overrides: ClipOverrides;
+  anchors?: SavedManualAnchor[];
 }
 
 export interface ClipListItem {
@@ -92,6 +130,7 @@ export interface ClipListItem {
   duration_s: number;
   fps: number;
   summary: ClipSummary;
+  has_cache?: boolean;
   has_debug: boolean;
 }
 

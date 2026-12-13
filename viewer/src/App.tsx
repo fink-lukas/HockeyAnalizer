@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRight,
+  Check,
   Circle,
-  Eye,
+  Crosshair,
   Flame,
   Gauge,
+  Grid,
   MousePointer2,
   Pause,
   Pencil,
@@ -12,20 +15,92 @@ import {
   RotateCcw,
   SkipBack,
   SkipForward,
+  Square,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { RinkCanvas } from "./components/RinkCanvas";
+import { VideoOverlayCanvas } from "./components/VideoOverlayCanvas";
 import {
+  AnchorPoint,
   ClipListItem,
   ClipOverrides,
   DrawTool,
+  FrameData,
   TeamKey,
   TelestrationShape,
   TracksPayload,
 } from "./types";
 
 const DRAW_COLORS = ["#f97316", "#22c55e", "#0ea5e9", "#eab308", "#ec4899"];
+
+const HealthTimelineBar: React.FC<{
+  frames: FrameData[];
+  currentFrameIdx: number;
+  onSeek: (idx: number) => void;
+}> = ({ frames, currentFrameIdx, onSeek }) => {
+  const barRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = barRef.current;
+    if (!canvas || frames.length === 0) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const W = rect.width;
+    const H = rect.height;
+    ctx.fillStyle = "#161f30";
+    ctx.fillRect(0, 0, W, H);
+
+    const n = frames.length;
+    const step = Math.max(1, Math.floor(n / Math.max(1, W)));
+    for (let i = 0; i < n; i += step) {
+      const f = frames[i];
+      const x0 = (i / n) * W;
+      const w = Math.max(1.5, ((i + step) / n) * W - x0);
+      const st = f.health?.status ?? (f.valid ? (f.interpolated_h ? "warn" : "good") : "bad");
+      if (st === "good") ctx.fillStyle = "#22c55e";
+      else if (st === "warn") ctx.fillStyle = "#f59e0b";
+      else ctx.fillStyle = "#ef4444";
+      ctx.fillRect(x0, 2, w, H - 4);
+    }
+
+    // Draw manual anchor pins in bright cyan
+    for (let i = 0; i < n; i++) {
+      if (frames[i].manual_anchor) {
+        const x = (i / n) * W;
+        ctx.fillStyle = "#38bdf8";
+        ctx.fillRect(x - 1.5, 0, 3, H);
+      }
+    }
+
+    // Current playhead marker
+    const px = (currentFrameIdx / Math.max(1, n - 1)) * W;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(px - 1, 0, 2, H);
+  }, [frames, currentFrameIdx]);
+
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    onSeek(Math.round(frac * Math.max(0, frames.length - 1)));
+  };
+
+  return (
+    <canvas
+      ref={barRef}
+      onClick={handleClick}
+      className="health-bar-canvas"
+      title="Calibration health timeline: Green = verified, Amber = ad-locked/warn, Red = uncalibrated or physics anomaly, Cyan = manual anchor. Click to seek."
+    />
+  );
+};
 
 export default function App() {
   const [clips, setClips] = useState<ClipListItem[]>([]);
@@ -38,7 +113,8 @@ export default function App() {
     jersey_numbers: {},
   });
 
-  const [videoKind, setVideoKind] = useState<"source" | "debug">("source");
+  const [showIceGrid, setShowIceGrid] = useState(true);
+  const [showBoxes, setShowBoxes] = useState(true);
   const [currentFrameIdx, setCurrentFrameIdx] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -52,6 +128,15 @@ export default function App() {
   const [drawColor, setDrawColor] = useState(DRAW_COLORS[0]);
   const [shapes, setShapes] = useState<TelestrationShape[]>([]);
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null);
+
+  // Manual Keyframe Anchor Calibration State
+  const [calibrating, setCalibrating] = useState(false);
+  const [pendingVideoPt, setPendingVideoPt] = useState<{ x: number; y: number } | null>(null);
+  const [draftPoints, setDraftPoints] = useState<AnchorPoint[]>([]);
+  const [previewH, setPreviewH] = useState<number[] | null>(null);
+  const [previewErr, setPreviewErr] = useState<number | null>(null);
+  const [savingAnchor, setSavingAnchor] = useState(false);
+  const [calibMsg, setCalibMsg] = useState<string | null>(null);
 
   const [uploadJob, setUploadJob] = useState<{
     job_id: string;
@@ -102,13 +187,17 @@ export default function App() {
         setSelectedTrackId(null);
         setShapes([]);
         setIsPlaying(false);
+        setCalibrating(false);
+        setDraftPoints([]);
+        setPendingVideoPt(null);
+        setPreviewH(null);
+        setCalibMsg(null);
       });
     return () => {
       cancelled = true;
     };
   }, [activeClipId]);
 
-  // Poll active upload job
   useEffect(() => {
     if (!uploadJob || uploadJob.status === "done" || uploadJob.status === "error") return;
     const timer = window.setInterval(async () => {
@@ -123,12 +212,11 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [uploadJob, fetchClips]);
 
-  // Smooth RAF video -> frame index sync
   useEffect(() => {
     let raf = 0;
     const tick = () => {
       const v = videoRef.current;
-      if (v && data) {
+      if (v && data && !calibrating) {
         const idx = Math.max(
           0,
           Math.min(data.frames.length - 1, Math.round(v.currentTime * data.fps))
@@ -139,7 +227,41 @@ export default function App() {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [data]);
+  }, [data, calibrating]);
+
+  // Live preview homography whenever >= 4 manual points are placed
+  useEffect(() => {
+    if (!calibrating || !data || draftPoints.length < 4) {
+      setPreviewH(null);
+      setPreviewErr(null);
+      return;
+    }
+    let cancelled = false;
+    fetch("/api/preview-homography", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        width: data.width,
+        height: data.height,
+        points: draftPoints,
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.H_r2i) {
+          setPreviewH(res.H_r2i);
+          setPreviewErr(res.reproj_err_px ?? null);
+        } else {
+          setPreviewH(null);
+          setPreviewErr(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [calibrating, data, draftPoints]);
 
   const seekToFrame = useCallback(
     (idx: number) => {
@@ -152,6 +274,7 @@ export default function App() {
   );
 
   const togglePlay = useCallback(() => {
+    if (calibrating) return;
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
@@ -161,9 +284,8 @@ export default function App() {
       v.pause();
       setIsPlaying(false);
     }
-  }, []);
+  }, [calibrating]);
 
-  // Keyboard shortcuts: Space = play/pause, Left/Right = step frame
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
@@ -186,11 +308,16 @@ export default function App() {
         videoRef.current?.pause();
         setIsPlaying(false);
         seekToFrame(currentFrameIdx - (e.shiftKey ? 10 : 1));
+      } else if (e.code === "Escape" && calibrating) {
+        setCalibrating(false);
+        setPendingVideoPt(null);
+        setDraftPoints([]);
+        setPreviewH(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, seekToFrame, currentFrameIdx]);
+  }, [togglePlay, seekToFrame, currentFrameIdx, calibrating]);
 
   const persistOverrides = useCallback(
     async (next: ClipOverrides) => {
@@ -204,6 +331,77 @@ export default function App() {
     },
     [activeClipId]
   );
+
+  const startCalibrating = () => {
+    videoRef.current?.pause();
+    setIsPlaying(false);
+    setCalibrating(true);
+    setPendingVideoPt(null);
+    setCalibMsg(null);
+    // Load existing anchor points if this frame already has a saved manual anchor
+    const existing = data?.anchors?.find((a) => a.frame === currentFrameIdx);
+    setDraftPoints(existing ? existing.points : []);
+  };
+
+  const handleApplyAnchor = async () => {
+    if (!data || !activeClipId || draftPoints.length < 4) return;
+    setSavingAnchor(true);
+    setCalibMsg(null);
+    try {
+      const res = await fetch(`/api/clips/${activeClipId}/anchors`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ frame: currentFrameIdx, points: draftPoints }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: "Recalibration failed" }));
+        setCalibMsg(err.detail || "Recalibration failed");
+        return;
+      }
+      const updated: TracksPayload = await res.json();
+      setData(updated);
+      setCalibrating(false);
+      setPendingVideoPt(null);
+      setDraftPoints([]);
+      setPreviewH(null);
+      setCalibMsg(
+        `Anchor locked at F${currentFrameIdx} — recalibrated shot in ${updated.summary.recalibrate_ms ?? 0}ms!`
+      );
+      fetchClips(activeClipId);
+    } finally {
+      setSavingAnchor(false);
+    }
+  };
+
+  const handleDeleteAnchor = async (frameIdx: number) => {
+    if (!activeClipId) return;
+    const res = await fetch(`/api/clips/${activeClipId}/anchors/${frameIdx}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      const updated: TracksPayload = await res.json();
+      setData(updated);
+      setCalibMsg(`Removed manual anchor at F${frameIdx}`);
+      fetchClips(activeClipId);
+    }
+  };
+
+  const jumpToNextIssue = () => {
+    if (!data) return;
+    const n = data.frames.length;
+    // Find next frame (skipping a 1-second window around current frame) with warn/bad health
+    const skip = Math.round(data.fps * 0.8);
+    for (let offset = skip; offset < n; offset++) {
+      const idx = (currentFrameIdx + offset) % n;
+      const st = data.frames[idx].health?.status;
+      if (st === "bad" || st === "warn") {
+        videoRef.current?.pause();
+        setIsPlaying(false);
+        seekToFrame(idx);
+        return;
+      }
+    }
+  };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -244,20 +442,18 @@ export default function App() {
     return currentFrame.players.find((p) => p.id === selectedTrackId) ?? null;
   }, [selectedTrackId, currentFrame]);
 
-  const videoUrl = activeClipId ? `/api/clips/${activeClipId}/video/${videoKind}` : "";
+  const videoUrl = activeClipId ? `/api/clips/${activeClipId}/video/source` : "";
 
-  const handleVideoSwitch = (nextKind: "source" | "debug") => {
-    const t = videoRef.current?.currentTime ?? 0;
-    const wasPlaying = videoRef.current ? !videoRef.current.paused : false;
-    setVideoKind(nextKind);
-    setTimeout(() => {
-      if (videoRef.current) {
-        videoRef.current.currentTime = t;
-        videoRef.current.playbackRate = playbackRate;
-        if (wasPlaying) videoRef.current.play();
-      }
-    }, 60);
-  };
+  const frameHealthStatus = currentFrame?.health?.status ?? (currentFrame?.valid ? "good" : "bad");
+  const frameHealthLabel = useMemo(() => {
+    if (!currentFrame) return "";
+    if (currentFrame.manual_anchor) return "Manual Anchor (Pinned)";
+    if (!currentFrame.valid) return "Uncalibrated / Non-Main Cam";
+    const h = currentFrame.health;
+    if (!h) return currentFrame.interpolated_h ? "Ad-Locked" : "Calibrated";
+    const reasonStr = h.reasons.length > 0 ? ` · ${h.reasons[0]}` : "";
+    return `Health ${h.score}%${reasonStr}`;
+  }, [currentFrame]);
 
   return (
     <div className="app-shell">
@@ -266,7 +462,7 @@ export default function App() {
           <div className="brand-badge">HA</div>
           <div>
             <h1>HockeyAnalyzer</h1>
-            <span>Offline AI Broadcast Tracking · IIHF 60×30m Tactical Board</span>
+            <span>Static-Ad Camera Lock · Physics Health Monitor · Instant Anchor Calibration</span>
           </div>
         </div>
 
@@ -319,6 +515,67 @@ export default function App() {
         </div>
       )}
 
+      {calibrating && data && (
+        <div className="calib-banner">
+          <div className="calib-banner-left">
+            <Crosshair size={16} color="#38bdf8" />
+            <div>
+              <strong>Calibrating Frame F{currentFrameIdx}</strong>
+              <span style={{ marginLeft: 10, color: "#cbd5e1" }}>
+                {pendingVideoPt
+                  ? `Step 2: Click the matching IIHF landmark on the 2D RINK (snaps automatically) for Pin #${draftPoints.length + 1}`
+                  : `Step 1: Click a clear ice landmark on the VIDEO (faceoff dot, blue line × boards, goal post) — ${draftPoints.length}/4+ placed`}
+              </span>
+              {previewErr !== null && (
+                <span className="pill ok" style={{ marginLeft: 10 }}>
+                  Live Preview: {previewErr}px err
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="btn-group">
+            <button
+              className="btn btn-sm"
+              onClick={() => {
+                if (pendingVideoPt) setPendingVideoPt(null);
+                else setDraftPoints((pts) => pts.slice(0, -1));
+              }}
+              disabled={!pendingVideoPt && draftPoints.length === 0}
+            >
+              <RotateCcw size={13} /> Undo Pin
+            </button>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={draftPoints.length < 4 || savingAnchor}
+              onClick={handleApplyAnchor}
+            >
+              <Check size={13} /> {savingAnchor ? "Solving..." : "Lock Anchor & Re-Track Shot"}
+            </button>
+            <button
+              className="btn btn-sm"
+              onClick={() => {
+                setCalibrating(false);
+                setPendingVideoPt(null);
+                setDraftPoints([]);
+                setPreviewH(null);
+              }}
+            >
+              <X size={13} /> Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {calibMsg && !calibrating && (
+        <div className="info-banner">
+          <span>{calibMsg}</span>
+          <button className="btn btn-sm" onClick={() => setCalibMsg(null)}>
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
       {!data ? (
         <div className="empty-state">
           <p style={{ fontSize: 16, marginBottom: 8 }}>No tracked clip loaded.</p>
@@ -327,7 +584,7 @@ export default function App() {
       ) : (
         <>
           <main className="main-grid">
-            {/* LEFT: Broadcast Video + Transport */}
+            {/* LEFT: Broadcast Video + Live 60fps Canvas Overlay + Health Bar */}
             <section className="card">
               <div className="card-header">
                 <div className="card-title">
@@ -335,37 +592,47 @@ export default function App() {
                   {currentFrame && (
                     <span
                       className={`pill ${
-                        !currentFrame.valid
-                          ? "bad"
-                          : currentFrame.interpolated_h
+                        currentFrame.manual_anchor
+                          ? ""
+                          : frameHealthStatus === "good"
+                          ? "ok"
+                          : frameHealthStatus === "warn"
                           ? "warn"
-                          : "ok"
+                          : "bad"
                       }`}
                     >
-                      {!currentFrame.valid
-                        ? "Non-Main Cam"
-                        : currentFrame.interpolated_h
-                        ? "Interpolated H"
-                        : `Calibrated · ${currentFrame.reproj_err_px ?? "—"}px`}
+                      {frameHealthLabel}
                     </span>
                   )}
                 </div>
 
                 <div className="btn-group">
                   <button
-                    className={`btn btn-sm ${videoKind === "source" ? "active" : ""}`}
-                    onClick={() => handleVideoSwitch("source")}
+                    className={`btn btn-sm ${showIceGrid ? "active" : ""}`}
+                    onClick={() => setShowIceGrid((v) => !v)}
+                    title="Live projected IIHF rink lines on video"
                   >
-                    Original
+                    <Grid size={13} /> Ice Grid
                   </button>
-                  {data.debug_video_file && (
-                    <button
-                      className={`btn btn-sm ${videoKind === "debug" ? "active" : ""}`}
-                      onClick={() => handleVideoSwitch("debug")}
-                    >
-                      <Eye size={13} /> Calibration QA
-                    </button>
-                  )}
+                  <button
+                    className={`btn btn-sm ${showBoxes ? "active" : ""}`}
+                    onClick={() => setShowBoxes((v) => !v)}
+                    title="Show tracked player boxes on video"
+                  >
+                    <Square size={13} /> Boxes
+                  </button>
+                  <button
+                    className={`btn btn-sm ${calibrating ? "btn-primary" : ""}`}
+                    disabled={!data.has_cache}
+                    title={
+                      data.has_cache
+                        ? "Pin 4+ exact landmarks on this frame and re-track the shot in <1s"
+                        : "Re-process clip once to enable instant anchor calibration"
+                    }
+                    onClick={startCalibrating}
+                  >
+                    <Crosshair size={13} /> Calibrate Frame
+                  </button>
                 </div>
               </div>
 
@@ -378,13 +645,26 @@ export default function App() {
                   onPause={() => setIsPlaying(false)}
                   onEnded={() => setIsPlaying(false)}
                 />
+                <VideoOverlayCanvas
+                  videoWidth={data.width}
+                  videoHeight={data.height}
+                  rink={data.rink}
+                  frame={currentFrame}
+                  overrideH={previewH}
+                  showIceGrid={showIceGrid}
+                  showBoxes={showBoxes}
+                  teamColors={teamColors}
+                  overrides={overrides}
+                  calibrating={calibrating}
+                  pendingVideoPt={pendingVideoPt}
+                  draftPoints={draftPoints}
+                  onClickVideo={(imgX, imgY) => setPendingVideoPt({ x: imgX, y: imgY })}
+                />
               </div>
 
               <div className="transport">
                 <div className="timeline-row">
-                  <span className="mono">
-                    {(currentFrameIdx / data.fps).toFixed(2)}s
-                  </span>
+                  <span className="mono">{(currentFrameIdx / data.fps).toFixed(2)}s</span>
                   <input
                     className="timeline-slider"
                     type="range"
@@ -397,6 +677,13 @@ export default function App() {
                     F{currentFrameIdx}/{data.total_frames - 1}
                   </span>
                 </div>
+
+                {/* Color-coded Physics Calibration Health Strip */}
+                <HealthTimelineBar
+                  frames={data.frames}
+                  currentFrameIdx={currentFrameIdx}
+                  onSeek={seekToFrame}
+                />
 
                 <div className="transport-buttons">
                   <div className="btn-group">
@@ -422,6 +709,13 @@ export default function App() {
                     >
                       <SkipForward size={14} />
                     </button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={jumpToNextIssue}
+                      title="Jump to next physics anomaly or uncalibrated frame"
+                    >
+                      <AlertTriangle size={13} color="#f59e0b" /> Next Issue
+                    </button>
                   </div>
 
                   <div className="btn-group">
@@ -439,6 +733,32 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+
+                {/* Saved Manual Anchors Chips */}
+                {data.anchors && data.anchors.length > 0 && (
+                  <div className="anchor-chips-row">
+                    <span className="mono" style={{ fontSize: 11 }}>
+                      Manual Anchors:
+                    </span>
+                    {data.anchors.map((a) => (
+                      <span key={a.frame} className="anchor-chip">
+                        <button
+                          className="anchor-chip-jump"
+                          onClick={() => seekToFrame(a.frame)}
+                        >
+                          F{a.frame} ({a.points.length} pts)
+                        </button>
+                        <button
+                          className="anchor-chip-del"
+                          onClick={() => handleDeleteAnchor(a.frame)}
+                          title="Delete anchor & re-solve"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             </section>
 
@@ -447,6 +767,11 @@ export default function App() {
               <div className="card-header">
                 <div className="card-title">
                   <span>2D Tactical Rink ({data.rink.standard})</span>
+                  {calibrating && (
+                    <span className="pill">
+                      {pendingVideoPt ? "Click Matching Rink Landmark" : "Click Video First"}
+                    </span>
+                  )}
                 </div>
 
                 <div className="btn-group">
@@ -515,36 +840,48 @@ export default function App() {
                   drawColor={drawColor}
                   shapes={shapes}
                   onAddShape={(sh) => setShapes((prev) => [...prev, sh])}
+                  calibrating={calibrating}
+                  awaitingRinkClick={Boolean(pendingVideoPt)}
+                  draftPoints={draftPoints}
+                  onClickRinkLandmark={(rinkX, rinkY, label) => {
+                    if (!pendingVideoPt) return;
+                    setDraftPoints((prev) => [
+                      ...prev,
+                      {
+                        img_x: pendingVideoPt.x,
+                        img_y: pendingVideoPt.y,
+                        rink_x: rinkX,
+                        rink_y: rinkY,
+                        label,
+                      },
+                    ]);
+                    setPendingVideoPt(null);
+                  }}
                 />
 
-                {/* Telestration & Layer Controls */}
                 <div className="toolbar-row">
                   <div className="btn-group">
                     <button
                       className={`btn btn-sm ${drawTool === "select" ? "active" : ""}`}
                       onClick={() => setDrawTool("select")}
-                      title="Select & edit player track"
                     >
                       <MousePointer2 size={13} /> Select
                     </button>
                     <button
                       className={`btn btn-sm ${drawTool === "arrow" ? "active" : ""}`}
                       onClick={() => setDrawTool("arrow")}
-                      title="Draw tactical arrow"
                     >
                       <ArrowRight size={13} /> Arrow
                     </button>
                     <button
                       className={`btn btn-sm ${drawTool === "freehand" ? "active" : ""}`}
                       onClick={() => setDrawTool("freehand")}
-                      title="Freehand route"
                     >
                       <Pencil size={13} /> Draw
                     </button>
                     <button
                       className={`btn btn-sm ${drawTool === "circle" ? "active" : ""}`}
                       onClick={() => setDrawTool("circle")}
-                      title="Highlight zone"
                     >
                       <Circle size={13} /> Zone
                     </button>
@@ -562,7 +899,6 @@ export default function App() {
                       className="btn btn-sm"
                       onClick={() => setShapes((s) => s.slice(0, -1))}
                       disabled={shapes.length === 0}
-                      title="Undo drawing"
                     >
                       <RotateCcw size={13} />
                     </button>
@@ -570,7 +906,6 @@ export default function App() {
                       className="btn btn-sm"
                       onClick={() => setShapes([])}
                       disabled={shapes.length === 0}
-                      title="Clear drawings"
                     >
                       <Trash2 size={13} />
                     </button>
@@ -604,8 +939,7 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Human-in-the-loop Track Inspector */}
-                {selectedTrackId !== null && (
+                {selectedTrackId !== null && !calibrating && (
                   <div className="inspector-bar">
                     <div>
                       <strong>Track #{selectedTrackId}</strong>
@@ -671,11 +1005,29 @@ export default function App() {
           {/* Summary Analytics Strip */}
           <section className="stats-strip">
             <div className="stat-card">
-              <div className="stat-label">Calibration Coverage</div>
-              <div className="stat-value">{data.summary.coverage_pct}%</div>
+              <div className="stat-label">Physics Health (G / W / B)</div>
+              <div className="stat-value">
+                {data.summary.health
+                  ? `${data.summary.health.good_pct}% / ${data.summary.health.warn_pct}% / ${data.summary.health.bad_pct}%`
+                  : `${data.summary.coverage_pct}%`}
+              </div>
               <div className="stat-sub">
-                {data.summary.valid_frames}/{data.total_frames} main-cam frames ·{" "}
-                {data.summary.median_reproj_err_px ?? "—"} px err
+                {data.summary.health
+                  ? `${data.summary.health.physics_anomaly_frames} anomaly frames · ${data.summary.manual_anchor_count ?? 0} anchors`
+                  : `${data.summary.valid_frames}/${data.total_frames} frames`}
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Camera Stabilization</div>
+              <div className="stat-value">
+                {data.summary.stabilized_jitter_cm !== undefined
+                  ? `${data.summary.stabilized_jitter_cm} cm`
+                  : `${data.summary.median_reproj_err_px ?? "—"} px`}
+              </div>
+              <div className="stat-sub">
+                {data.summary.raw_jitter_cm !== undefined
+                  ? `Down from ${data.summary.raw_jitter_cm} cm raw wobble`
+                  : "Median reprojection error"}
               </div>
             </div>
             <div className="stat-card">
@@ -696,17 +1048,10 @@ export default function App() {
               </div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Puck Tracking Coverage</div>
+              <div className="stat-label">Puck Coverage</div>
               <div className="stat-value">{data.summary.puck_coverage_pct}%</div>
               <div className="stat-sub">
-                {data.summary.puck_frames} frames (detected + interpolated)
-              </div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">GPU Compute Time</div>
-              <div className="stat-value">{data.summary.processing_time_s}s</div>
-              <div className="stat-sub">
-                {data.duration_s}s clip · {data.summary.unique_tracks} tracks
+                {data.summary.puck_frames} frames · {data.summary.unique_tracks} tracks
               </div>
             </div>
           </section>

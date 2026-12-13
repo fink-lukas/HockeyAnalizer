@@ -339,6 +339,61 @@ def compute_player_masked_camera_motion(
     return inter_M, scene_cuts
 
 
+@dataclass
+class ManualAnchor:
+    frame_idx: int
+    correspondences: list[tuple[float, float, float, float]]  # (img_x, img_y, rink_x, rink_y)
+
+
+def solve_manual_anchor_homography(
+    anchor: ManualAnchor,
+    img_w: int,
+    img_h: int,
+    spec: RinkSpec = IIHF_RINK,
+) -> FrameHomography | None:
+    """Solve exact rink <-> image homography from >= 4 user-clicked landmark pairs."""
+    if len(anchor.correspondences) < 4:
+        return None
+    img_pts = np.array([[c[0], c[1]] for c in anchor.correspondences], dtype=np.float64)
+    rink_pts = np.array([[c[2], c[3]] for c in anchor.correspondences], dtype=np.float64)
+
+    method = 0 if len(anchor.correspondences) == 4 else cv2.USAC_MAGSAC
+    H_r2i, mask = cv2.findHomography(rink_pts, img_pts, method=method, ransacReprojThreshold=25.0)
+    if H_r2i is None:
+        return None
+    if mask is not None and int(mask.sum()) >= 4:
+        inl = mask.ravel().astype(bool)
+        H_ref, _ = cv2.findHomography(rink_pts[inl], img_pts[inl], method=0)
+        if H_ref is not None:
+            H_r2i = H_ref
+        n_inl = int(inl.sum())
+    else:
+        n_inl = len(anchor.correspondences)
+
+    try:
+        H_i2r = np.linalg.inv(H_r2i)
+        H_i2r = H_i2r / H_i2r[2, 2]
+        H_r2i = H_r2i / H_r2i[2, 2]
+    except np.linalg.LinAlgError:
+        return None
+
+    proj_px = project_points(H_r2i, rink_pts)
+    med_err = float(np.median(np.linalg.norm(proj_px - img_pts, axis=1)))
+
+    return FrameHomography(
+        frame_idx=anchor.frame_idx,
+        valid=True,
+        segment_id=-1,
+        H_img_to_rink=H_i2r,
+        H_rink_to_img=H_r2i,
+        reproj_err_px=med_err,
+        num_keypoints=len(anchor.correspondences),
+        num_inliers=n_inl,
+        interpolated=False,
+        raw_keypoints=None,
+    )
+
+
 def stabilize_homographies_globally(
     raw_homographies: list[FrameHomography],
     inter_M: dict[int, np.ndarray],
@@ -348,6 +403,7 @@ def stabilize_homographies_globally(
     img_h: int,
     fps: float,
     spec: RinkSpec = IIHF_RINK,
+    manual_anchors: list[ManualAnchor] | None = None,
 ) -> list[FrameHomography]:
     """Globally stabilize homographies per continuous shot via reference-frame factorization.
 
@@ -405,9 +461,16 @@ def stabilize_homographies_globally(
         for fh in raw_homographies
     ]
 
+    # Pre-solve any user-provided manual anchor keyframes
+    manual_by_frame: dict[int, FrameHomography] = {}
+    for ma in manual_anchors or []:
+        if 0 <= ma.frame_idx < n:
+            solved = solve_manual_anchor_homography(ma, img_w, img_h, spec)
+            if solved is not None:
+                manual_by_frame[ma.frame_idx] = solved
+
     seg_counter = 0
-    # Cap pure unanchored extrapolation from the nearest valid keypoint frame to ~8s so long glare
-    # pans stay locked without extrapolating forever on bad segments.
+    # Cap pure unanchored extrapolation from the nearest valid keypoint frame to ~12s
     max_extrap_frames = int(round(fps * 12.0))
 
     for s0, s1 in shots:
@@ -415,22 +478,36 @@ def stabilize_homographies_globally(
         if shot_len < 6:
             continue
 
-        # Reject intro graphics / title cards / empty ice (must have active players on ice)
-        player_counts = [len(player_boxes_by_frame.get(f, [])) for f in range(s0, s1 + 1)]
-        if float(np.median(player_counts)) < 2.0:
-            continue
+        # Check if user explicitly anchored this shot (bypasses empty-ice check & noisy auto-keypoints!)
+        shot_manuals = sorted(f for f in manual_by_frame if s0 <= f <= s1)
+
+        if not shot_manuals:
+            # Reject intro graphics / title cards / empty ice (must have active players on ice)
+            player_counts = [len(player_boxes_by_frame.get(f, [])) for f in range(s0, s1 + 1)]
+            if float(np.median(player_counts)) < 2.0:
+                continue
 
         # Collect keypoint-valid frames inside this shot
-        kp_valid = [f for f in range(s0, s1 + 1) if raw_homographies[f].valid and raw_homographies[f].H_img_to_rink is not None]
-        if len(kp_valid) < 3:
-            continue
+        if shot_manuals:
+            kp_valid = shot_manuals
+        else:
+            kp_valid = [
+                f
+                for f in range(s0, s1 + 1)
+                if raw_homographies[f].valid and raw_homographies[f].H_img_to_rink is not None
+            ]
+            if len(kp_valid) < 3:
+                continue
 
-        # Pick reference frame r = best-calibrated keypoint frame near the middle of valid observations
+        # Pick reference frame r = middle manual anchor, or best auto-keypoint frame near middle
         mid_f = kp_valid[len(kp_valid) // 2]
-        r = min(
-            kp_valid,
-            key=lambda f: raw_homographies[f].reproj_err_px + 0.005 * abs(f - mid_f),
-        )
+        if shot_manuals:
+            r = mid_f
+        else:
+            r = min(
+                kp_valid,
+                key=lambda f: raw_homographies[f].reproj_err_px + 0.005 * abs(f - mid_f),
+            )
 
         # Chain C_{r->t} forward and backward from r across [s0..s1]
         C_r2t: dict[int, np.ndarray] = {r: np.eye(3, dtype=np.float64)}
@@ -473,30 +550,30 @@ def stabilize_homographies_globally(
         for f in kp_valid:
             if f not in C_r2t:
                 continue
-            H_r_t = raw_homographies[f].H_img_to_rink @ C_r2t[f]
+            src_fh = manual_by_frame[f] if shot_manuals else raw_homographies[f]
+            H_r_t = src_fh.H_img_to_rink @ C_r2t[f]
             H_r_t = H_r_t / H_r_t[2, 2]
             pts_m = project_points(H_r_t, anchors_ref)
             if not np.all(np.isfinite(pts_m)):
                 continue
-            if np.max(np.abs(pts_m)) > 120.0:
+            if np.max(np.abs(pts_m)) > 150.0:
                 continue
             obs_frames.append(f)
             obs_anchors.append(pts_m)
-            err = max(1.0, raw_homographies[f].reproj_err_px)
-            w = float(raw_homographies[f].num_inliers) / (err**1.5)
+            err = max(1.0, src_fh.reproj_err_px)
+            w = 1000.0 if shot_manuals else (float(src_fh.num_inliers) / (err**1.5))
             obs_weights.append(w)
 
-        if len(obs_frames) < 3:
+        if len(obs_frames) < (1 if shot_manuals else 3):
             continue
 
         obs_frames_arr = np.array(obs_frames, dtype=np.float64)
         obs_anchors_arr = np.stack(obs_anchors, axis=0)  # (K, 4, 2)
         obs_weights_arr = np.array(obs_weights, dtype=np.float64)
 
-        # Reject only local outliers (compare each observation against its temporal neighbors within +/- 90 frames,
-        # NOT a single global median across 500 frames where slow optical-flow drift is expected!).
+        # Reject only local outliers for auto-keypoints (never discard explicit user manual anchors!)
         inlier_obs = np.ones(len(obs_frames_arr), dtype=bool)
-        if len(obs_frames_arr) >= 5:
+        if not shot_manuals and len(obs_frames_arr) >= 5:
             local_devs = np.zeros(len(obs_frames_arr), dtype=np.float64)
             for idx_k, fk in enumerate(obs_frames_arr):
                 nbr = np.abs(obs_frames_arr - fk) <= max(45.0, fps * 2.5)
@@ -519,36 +596,45 @@ def stabilize_homographies_globally(
         obs_w_clean = obs_weights_arr[inlier_obs]
         valid_kp_set = set(int(x) for x in obs_f_clean)
 
-        # Compute smoothed slow-drift trajectory H_r_smooth(t) for every connected frame in [s0..s1]:
-        # Weighted Gaussian kernel regression (bandwidth = ~2.0 seconds) absorbs slow optical-flow
-        # accumulation while completely crushing per-frame YOLO keypoint jitter!
+        # Compute smoothed slow-drift trajectory H_r_smooth(t) for every connected frame in [s0..s1].
+        # For manual anchors: exact piecewise linear interpolation between consecutive anchors (so each
+        # anchor frame has 0.0 error and drift between anchors is smoothly absorbed by static-ad tracking!).
         sigma_frames = max(18.0, fps * 2.0)
         connected_frames = sorted(C_t2r.keys())
         min_kp_f, max_kp_f = int(obs_f_clean[0]), int(obs_f_clean[-1])
+        extrap_lim = max_extrap_frames * 3 if shot_manuals else max_extrap_frames
 
         placed_any = False
         for f in connected_frames:
-            # Guard against extreme unanchored extrapolation
-            if f < min_kp_f - max_extrap_frames or f > max_kp_f + max_extrap_frames:
+            if f < min_kp_f - extrap_lim or f > max_kp_f + extrap_lim:
                 continue
 
-            # Weighted local regression (Nadaraya-Watson with wide Gaussian kernel)
-            dt = (obs_f_clean - f) / sigma_frames
-            kernel = np.exp(-0.5 * (dt**2)) * obs_w_clean
-            k_sum = float(kernel.sum())
-            if k_sum < 1e-12:
-                # Far from observations -> smoothly pin to nearest endpoint consensus
-                nearest_idx = int(np.argmin(np.abs(obs_f_clean - f)))
-                target_anchors = obs_a_clean[nearest_idx].astype(np.float32)
+            if shot_manuals:
+                if len(obs_f_clean) == 1:
+                    target_anchors = obs_a_clean[0].astype(np.float32)
+                else:
+                    # Exact piecewise-linear interpolation in reference-anchor space (clamped outside ends)
+                    target_anchors = np.zeros((4, 2), dtype=np.float32)
+                    for a_i in range(4):
+                        for dim in range(2):
+                            target_anchors[a_i, dim] = float(
+                                np.interp(f, obs_f_clean, obs_a_clean[:, a_i, dim])
+                            )
             else:
-                target_anchors = np.tensordot(kernel / k_sum, obs_a_clean, axes=(0, 0)).astype(np.float32)
+                dt = (obs_f_clean - f) / sigma_frames
+                kernel = np.exp(-0.5 * (dt**2)) * obs_w_clean
+                k_sum = float(kernel.sum())
+                if k_sum < 1e-12:
+                    nearest_idx = int(np.argmin(np.abs(obs_f_clean - f)))
+                    target_anchors = obs_a_clean[nearest_idx].astype(np.float32)
+                else:
+                    target_anchors = np.tensordot(kernel / k_sum, obs_a_clean, axes=(0, 0)).astype(np.float32)
 
-            # Reconstruct smooth reference homography H_r_smooth(f) and map back to frame f!
             H_r_smooth = cv2.getPerspectiveTransform(anchors_ref, target_anchors).astype(np.float64)
             H_i2r = H_r_smooth @ C_t2r[f]
             H_i2r = H_i2r / H_i2r[2, 2]
 
-            if not check_homography_geometry(H_i2r, img_w, img_h, spec):
+            if not shot_manuals and not check_homography_geometry(H_i2r, img_w, img_h, spec):
                 continue
 
             try:
@@ -557,7 +643,7 @@ def stabilize_homographies_globally(
             except np.linalg.LinAlgError:
                 continue
 
-            orig = raw_homographies[f]
+            orig = manual_by_frame[f] if f in manual_by_frame else raw_homographies[f]
             result[f] = FrameHomography(
                 frame_idx=f,
                 valid=True,
