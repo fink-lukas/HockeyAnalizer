@@ -339,10 +339,14 @@ def compute_player_masked_camera_motion(
     return inter_M, scene_cuts
 
 
+from pipeline.ptz_camera import LineCorrespondence, solve_mixed_points_and_lines
+
+
 @dataclass
 class ManualAnchor:
     frame_idx: int
     correspondences: list[tuple[float, float, float, float]]  # (img_x, img_y, rink_x, rink_y)
+    lines: list[LineCorrespondence] | None = None
 
 
 def solve_manual_anchor_homography(
@@ -351,35 +355,17 @@ def solve_manual_anchor_homography(
     img_h: int,
     spec: RinkSpec = IIHF_RINK,
 ) -> FrameHomography | None:
-    """Solve exact rink <-> image homography from >= 4 user-clicked landmark pairs."""
-    if len(anchor.correspondences) < 4:
+    """Solve exact rink <-> image homography from >= 4 constraints (any mix of clicked points + drawn rink lines)."""
+    solved = solve_mixed_points_and_lines(
+        anchor.correspondences,
+        anchor.lines or [],
+        img_w,
+        img_h,
+    )
+    if solved is None:
         return None
-    img_pts = np.array([[c[0], c[1]] for c in anchor.correspondences], dtype=np.float64)
-    rink_pts = np.array([[c[2], c[3]] for c in anchor.correspondences], dtype=np.float64)
-
-    method = 0 if len(anchor.correspondences) == 4 else cv2.USAC_MAGSAC
-    H_r2i, mask = cv2.findHomography(rink_pts, img_pts, method=method, ransacReprojThreshold=25.0)
-    if H_r2i is None:
-        return None
-    if mask is not None and int(mask.sum()) >= 4:
-        inl = mask.ravel().astype(bool)
-        H_ref, _ = cv2.findHomography(rink_pts[inl], img_pts[inl], method=0)
-        if H_ref is not None:
-            H_r2i = H_ref
-        n_inl = int(inl.sum())
-    else:
-        n_inl = len(anchor.correspondences)
-
-    try:
-        H_i2r = np.linalg.inv(H_r2i)
-        H_i2r = H_i2r / H_i2r[2, 2]
-        H_r2i = H_r2i / H_r2i[2, 2]
-    except np.linalg.LinAlgError:
-        return None
-
-    proj_px = project_points(H_r2i, rink_pts)
-    med_err = float(np.median(np.linalg.norm(proj_px - img_pts, axis=1)))
-
+    H_i2r, H_r2i, med_err, _ = solved
+    n_total = len(anchor.correspondences) + len(anchor.lines or [])
     return FrameHomography(
         frame_idx=anchor.frame_idx,
         valid=True,
@@ -387,8 +373,8 @@ def solve_manual_anchor_homography(
         H_img_to_rink=H_i2r,
         H_rink_to_img=H_r2i,
         reproj_err_px=med_err,
-        num_keypoints=len(anchor.correspondences),
-        num_inliers=n_inl,
+        num_keypoints=n_total,
+        num_inliers=n_total,
         interpolated=False,
         raw_keypoints=None,
     )

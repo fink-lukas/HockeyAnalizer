@@ -171,15 +171,35 @@ def save_arena_views(
     views: list[ArenaReferenceView],
     arenas_dir: Path = ARENAS_DIR,
 ) -> dict[str, Any]:
+    from pipeline.ptz_camera import estimate_3d_tripod_from_homographies
+
     aid = safe_arena_id(arena_id)
     d = arenas_dir / aid
     d.mkdir(parents=True, exist_ok=True)
     with (d / "views.pkl").open("wb") as fp:
         pickle.dump(views, fp, protocol=pickle.HIGHEST_PROTOCOL)
+
+    tripod_info = None
+    if views:
+        try:
+            Hs_r2i = [np.linalg.inv(v.H_img_to_rink) for v in views]
+            model, _, ptz_err = estimate_3d_tripod_from_homographies(
+                Hs_r2i, views[0].img_w, views[0].img_h
+            )
+            tripod_info = {
+                "x_m": model.position_m[0],
+                "y_m": model.position_m[1],
+                "z_m": model.position_m[2],
+                "ptz_err_px": ptz_err,
+            }
+        except Exception:
+            tripod_info = None
+
     meta = {
         "arena_id": aid,
         "name": display_name.strip() or aid,
         "view_count": len(views),
+        "tripod_3d": tripod_info,
         "views": [
             {
                 "view_id": v.view_id,

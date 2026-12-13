@@ -54,6 +54,8 @@ def _measure_homography_jitter_cm(
 
 
 def load_manual_anchors(out_dir: Path) -> list[ManualAnchor]:
+    from pipeline.ptz_camera import LineCorrespondence
+
     anchors_file = out_dir / ANCHORS_FILENAME
     if not anchors_file.exists():
         return []
@@ -64,8 +66,18 @@ def load_manual_anchors(out_dir: Path) -> list[ManualAnchor]:
             (float(p["img_x"]), float(p["img_y"]), float(p["rink_x"]), float(p["rink_y"]))
             for p in item.get("points", [])
         ]
-        if len(pairs) >= 4:
-            out.append(ManualAnchor(frame_idx=int(item["frame"]), correspondences=pairs))
+        lines = [
+            LineCorrespondence(
+                line_id=str(ln["line_id"]),
+                img_x1=float(ln["img_x1"]),
+                img_y1=float(ln["img_y1"]),
+                img_x2=float(ln["img_x2"]),
+                img_y2=float(ln["img_y2"]),
+            )
+            for ln in item.get("lines", [])
+        ]
+        if len(pairs) + len(lines) >= 4 or (len(pairs) >= 2 and len(lines) >= 2):
+            out.append(ManualAnchor(frame_idx=int(item["frame"]), correspondences=pairs, lines=lines))
     return out
 
 

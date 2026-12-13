@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { computeVisibleIcePolygon } from "../homographyMath";
 import { IIHF_SNAP_LANDMARKS, snapToLandmark } from "../landmarks";
 import {
   AnchorPoint,
@@ -13,6 +14,8 @@ import {
 
 interface RinkCanvasProps {
   rink: RinkMeta;
+  videoWidth: number;
+  videoHeight: number;
   frames: FrameData[];
   currentFrameIdx: number;
   fps: number;
@@ -24,14 +27,18 @@ interface RinkCanvasProps {
   showSpeeds: boolean;
   showHeatmap: boolean;
   showRefs: boolean;
+  showCameraFov: boolean;
+  overrideH?: number[] | null;
   drawTool: DrawTool;
   drawColor: string;
   shapes: TelestrationShape[];
   onAddShape: (shape: TelestrationShape) => void;
   calibrating?: boolean;
   awaitingRinkClick?: boolean;
+  activeLineId?: string | null;
   draftPoints?: AnchorPoint[];
   onClickRinkLandmark?: (rinkX: number, rinkY: number, label: string) => void;
+  onMovePointRink?: (index: number, rinkX: number, rinkY: number, label: string) => void;
 }
 
 const PAD = 22;
@@ -68,6 +75,8 @@ function drawRoundedRinkPath(
 
 export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   rink,
+  videoWidth,
+  videoHeight,
   frames,
   currentFrameIdx,
   fps,
@@ -79,18 +88,23 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   showSpeeds,
   showHeatmap,
   showRefs,
+  showCameraFov,
+  overrideH = null,
   drawTool,
   drawColor,
   shapes,
   onAddShape,
   calibrating = false,
   awaitingRinkClick = false,
+  activeLineId = null,
   draftPoints = [],
   onClickRinkLandmark,
+  onMovePointRink,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [draftShape, setDraftShape] = useState<TelestrationShape | null>(null);
   const [hoverSnap, setHoverSnap] = useState<{ x: number; y: number; label: string } | null>(null);
+  const [draggingPinIdx, setDraggingPinIdx] = useState<number | null>(null);
 
   const getEffectiveTeam = (p: PlayerFrame): TeamKey => {
     const ov = overrides.team_overrides[String(p.id)];
@@ -112,8 +126,18 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = clientToRink(e);
     if (calibrating) {
+      // Allow dragging an existing placed rink pin to reposition/resnap it!
+      if (!awaitingRinkClick && onMovePointRink) {
+        for (let i = 0; i < draftPoints.length; i++) {
+          if (Math.hypot(draftPoints[i].rink_x - pt.x, draftPoints[i].rink_y - pt.y) < 1.8) {
+            (e.target as HTMLCanvasElement).setPointerCapture(e.pointerId);
+            setDraggingPinIdx(i);
+            return;
+          }
+        }
+      }
       if (awaitingRinkClick && onClickRinkLandmark) {
-        const snapped = snapToLandmark(pt.x, pt.y, 2.2);
+        const snapped = snapToLandmark(pt.x, pt.y, 1.8);
         onClickRinkLandmark(snapped.x, snapped.y, snapped.label);
       }
       return;
@@ -146,9 +170,15 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (calibrating) {
+      const pt = clientToRink(e);
+      if (draggingPinIdx !== null && onMovePointRink) {
+        const snapped = snapToLandmark(pt.x, pt.y, 1.8);
+        setHoverSnap({ x: snapped.x, y: snapped.y, label: snapped.label });
+        onMovePointRink(draggingPinIdx, snapped.x, snapped.y, snapped.label);
+        return;
+      }
       if (awaitingRinkClick) {
-        const pt = clientToRink(e);
-        const snapped = snapToLandmark(pt.x, pt.y, 2.2);
+        const snapped = snapToLandmark(pt.x, pt.y, 1.8);
         setHoverSnap({ x: snapped.x, y: snapped.y, label: snapped.label });
       } else {
         setHoverSnap(null);
@@ -169,6 +199,11 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   };
 
   const handlePointerUp = () => {
+    if (draggingPinIdx !== null) {
+      setDraggingPinIdx(null);
+      setHoverSnap(null);
+      return;
+    }
     if (!draftShape) return;
     const p0 = draftShape.points[0];
     const p1 = draftShape.points[draftShape.points.length - 1];
@@ -381,8 +416,65 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
       ctx.fill();
     }
 
-    // --- Skating Trails ---
+    // --- Exact Visible Ice Portion (Camera Frustum Polygon) ---
     const frame = frames[currentFrameIdx];
+    const activeH = overrideH ?? (frame?.valid ? frame.H_r2i ?? null : null);
+    if ((showCameraFov || calibrating) && activeH && activeH.length === 9) {
+      const fovPoly = computeVisibleIcePolygon(activeH, videoWidth, videoHeight);
+      if (fovPoly && fovPoly.length >= 3) {
+        ctx.save();
+        // Darken the OFF-SCREEN ice subtly using even-odd fill rule so the visible area pops clearly!
+        ctx.beginPath();
+        ctx.rect(PAD, PAD, drawW, drawH);
+        ctx.moveTo(mx(fovPoly[0].x), my(fovPoly[0].y));
+        for (let k = 1; k < fovPoly.length; k++) {
+          ctx.lineTo(mx(fovPoly[k].x), my(fovPoly[k].y));
+        }
+        ctx.closePath();
+        ctx.fillStyle = "rgba(15, 23, 42, 0.30)";
+        ctx.fill("evenodd");
+
+        // Crisp glowing cyan border around the exact visible ice portion
+        ctx.beginPath();
+        ctx.moveTo(mx(fovPoly[0].x), my(fovPoly[0].y));
+        for (let k = 1; k < fovPoly.length; k++) {
+          ctx.lineTo(mx(fovPoly[k].x), my(fovPoly[k].y));
+        }
+        ctx.closePath();
+        ctx.strokeStyle = overrideH ? "rgba(249, 115, 22, 0.9)" : "rgba(14, 165, 233, 0.85)";
+        ctx.lineWidth = overrideH ? 2.5 : 2;
+        if (overrideH) ctx.setLineDash([6, 4]);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Highlight active official rink line when in Line Calibration Mode
+    if (calibrating && activeLineId) {
+      const lineSegments: Record<string, [number, number, number, number]> = {
+        left_goal: [rink.goal_line_m, 1.29, rink.goal_line_m, 28.71],
+        left_blue: [rink.blue_line_m, 0, rink.blue_line_m, 30],
+        center_red: [30, 0, 30, 30],
+        right_blue: [60 - rink.blue_line_m, 0, 60 - rink.blue_line_m, 30],
+        right_goal: [60 - rink.goal_line_m, 1.29, 60 - rink.goal_line_m, 28.71],
+        far_boards: [8.5, 0, 51.5, 0],
+        near_boards: [8.5, 30, 51.5, 30],
+      };
+      const seg = lineSegments[activeLineId];
+      if (seg) {
+        ctx.save();
+        ctx.strokeStyle = "#f97316";
+        ctx.lineWidth = 5;
+        ctx.globalAlpha = 0.75;
+        ctx.beginPath();
+        ctx.moveTo(mx(seg[0]), my(seg[1]));
+        ctx.lineTo(mx(seg[2]), my(seg[3]));
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // --- Skating Trails ---
     if (showTrails && frame && frame.valid) {
       const trailFrames = Math.round(fps * 1.4);
       const startIdx = Math.max(0, currentFrameIdx - trailFrames);
@@ -639,6 +731,8 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
     }
   }, [
     rink,
+    videoWidth,
+    videoHeight,
     frames,
     currentFrameIdx,
     fps,
@@ -649,12 +743,16 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
     showSpeeds,
     showHeatmap,
     showRefs,
+    showCameraFov,
+    overrideH,
     shapes,
     draftShape,
     calibrating,
     awaitingRinkClick,
+    activeLineId,
     draftPoints,
     hoverSnap,
+    draggingPinIdx,
   ]);
 
   return (

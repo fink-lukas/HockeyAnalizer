@@ -23,8 +23,9 @@ import {
   X,
 } from "lucide-react";
 import { RinkCanvas } from "./components/RinkCanvas";
-import { VideoOverlayCanvas } from "./components/VideoOverlayCanvas";
+import { RINK_LINE_OPTIONS, VideoOverlayCanvas } from "./components/VideoOverlayCanvas";
 import {
+  AnchorLine,
   AnchorPoint,
   ArenaProfile,
   ClipListItem,
@@ -34,6 +35,7 @@ import {
   TeamKey,
   TelestrationShape,
   TracksPayload,
+  Tripod3D,
 } from "./types";
 
 const DRAW_COLORS = ["#f97316", "#22c55e", "#0ea5e9", "#eab308", "#ec4899"];
@@ -126,18 +128,24 @@ export default function App() {
   const [showSpeeds, setShowSpeeds] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(false);
   const [showRefs, setShowRefs] = useState(true);
+  const [showCameraFov, setShowCameraFov] = useState(true);
 
   const [drawTool, setDrawTool] = useState<DrawTool>("select");
   const [drawColor, setDrawColor] = useState(DRAW_COLORS[0]);
   const [shapes, setShapes] = useState<TelestrationShape[]>([]);
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null);
 
-  // Manual Keyframe Anchor Calibration State
+  // Manual Keyframe Anchor Calibration State (unlimited points + drawn lines + live preview!)
   const [calibrating, setCalibrating] = useState(false);
+  const [calibSubMode, setCalibSubMode] = useState<"point" | "line">("point");
+  const [activeLineId, setActiveLineId] = useState<string>("left_blue");
   const [pendingVideoPt, setPendingVideoPt] = useState<{ x: number; y: number } | null>(null);
   const [draftPoints, setDraftPoints] = useState<AnchorPoint[]>([]);
+  const [draftLines, setDraftLines] = useState<AnchorLine[]>([]);
   const [previewH, setPreviewH] = useState<number[] | null>(null);
   const [previewErr, setPreviewErr] = useState<number | null>(null);
+  const [previewPointErrs, setPreviewPointErrs] = useState<number[]>([]);
+  const [previewTripod, setPreviewTripod] = useState<Tripod3D | null>(null);
   const [savingAnchor, setSavingAnchor] = useState(false);
   const [calibMsg, setCalibMsg] = useState<string | null>(null);
 
@@ -209,8 +217,11 @@ export default function App() {
         setIsPlaying(false);
         setCalibrating(false);
         setDraftPoints([]);
+        setDraftLines([]);
         setPendingVideoPt(null);
         setPreviewH(null);
+        setPreviewPointErrs([]);
+        setPreviewTripod(null);
         setCalibMsg(null);
       });
     return () => {
@@ -249,39 +260,50 @@ export default function App() {
     return () => cancelAnimationFrame(raf);
   }, [data, calibrating]);
 
-  // Live preview homography whenever >= 4 manual points are placed
+  // Live debounced preview homography whenever >= 4 constraints (points + drawn lines) are placed or dragged!
   useEffect(() => {
-    if (!calibrating || !data || draftPoints.length < 4) {
+    const totalConstraints = draftPoints.length + draftLines.length;
+    if (!calibrating || !data || totalConstraints < 4) {
       setPreviewH(null);
       setPreviewErr(null);
+      setPreviewPointErrs([]);
+      setPreviewTripod(null);
       return;
     }
     let cancelled = false;
-    fetch("/api/preview-homography", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        width: data.width,
-        height: data.height,
-        points: draftPoints,
-      }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((res) => {
-        if (cancelled) return;
-        if (res?.H_r2i) {
-          setPreviewH(res.H_r2i);
-          setPreviewErr(res.reproj_err_px ?? null);
-        } else {
-          setPreviewH(null);
-          setPreviewErr(null);
-        }
+    const timer = window.setTimeout(() => {
+      fetch("/api/preview-homography", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          width: data.width,
+          height: data.height,
+          points: draftPoints,
+          lines: draftLines,
+        }),
       })
-      .catch(() => {});
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (cancelled) return;
+          if (res?.H_r2i) {
+            setPreviewH(res.H_r2i);
+            setPreviewErr(res.reproj_err_px ?? null);
+            setPreviewPointErrs(res.per_point_errs ?? []);
+            setPreviewTripod(res.tripod_3d ?? null);
+          } else {
+            setPreviewH(null);
+            setPreviewErr(null);
+            setPreviewPointErrs([]);
+            setPreviewTripod(null);
+          }
+        })
+        .catch(() => {});
+    }, 55);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [calibrating, data, draftPoints]);
+  }, [calibrating, data, draftPoints, draftLines]);
 
   const seekToFrame = useCallback(
     (idx: number) => {
@@ -358,20 +380,20 @@ export default function App() {
     setCalibrating(true);
     setPendingVideoPt(null);
     setCalibMsg(null);
-    // Load existing anchor points if this frame already has a saved manual anchor
     const existing = data?.anchors?.find((a) => a.frame === currentFrameIdx);
     setDraftPoints(existing ? existing.points : []);
+    setDraftLines(existing?.lines ? existing.lines : []);
   };
 
   const handleApplyAnchor = async () => {
-    if (!data || !activeClipId || draftPoints.length < 4) return;
+    if (!data || !activeClipId || draftPoints.length + draftLines.length < 4) return;
     setSavingAnchor(true);
     setCalibMsg(null);
     try {
       const res = await fetch(`/api/clips/${activeClipId}/anchors`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ frame: currentFrameIdx, points: draftPoints }),
+        body: JSON.stringify({ frame: currentFrameIdx, points: draftPoints, lines: draftLines }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: "Recalibration failed" }));
@@ -383,7 +405,10 @@ export default function App() {
       setCalibrating(false);
       setPendingVideoPt(null);
       setDraftPoints([]);
+      setDraftLines([]);
       setPreviewH(null);
+      setPreviewPointErrs([]);
+      setPreviewTripod(null);
       setCalibMsg(
         `Anchor locked at F${currentFrameIdx} — recalibrated shot in ${updated.summary.recalibrate_ms ?? 0}ms!`
       );
@@ -598,21 +623,59 @@ export default function App() {
 
       {calibrating && data && (
         <div className="calib-banner">
-          <div className="calib-banner-left">
+          <div className="calib-banner-left" style={{ flexWrap: "wrap" }}>
             <Crosshair size={16} color="#38bdf8" />
-            <div>
-              <strong>Calibrating Frame F{currentFrameIdx}</strong>
-              <span style={{ marginLeft: 10, color: "#cbd5e1" }}>
-                {pendingVideoPt
-                  ? `Step 2: Click the matching landmark on the 2D RINK (56 IIHF snap points) for Pin #${draftPoints.length + 1}`
-                  : `Step 1: Click a clear ice landmark on the VIDEO — ${draftPoints.length} placed (4 min, 6–10 spread out = sharpest fit!)`}
-              </span>
-              {previewErr !== null && (
-                <span className="pill ok" style={{ marginLeft: 10 }}>
-                  Live Preview: {previewErr}px err
-                </span>
+            <div className="btn-group">
+              <button
+                className={`btn btn-sm ${calibSubMode === "point" ? "active" : ""}`}
+                onClick={() => {
+                  setCalibSubMode("point");
+                  setPendingVideoPt(null);
+                }}
+              >
+                Pins ({draftPoints.length})
+              </button>
+              <button
+                className={`btn btn-sm ${calibSubMode === "line" ? "active" : ""}`}
+                onClick={() => {
+                  setCalibSubMode("line");
+                  setPendingVideoPt(null);
+                }}
+              >
+                Draw Lines ({draftLines.length})
+              </button>
+              {calibSubMode === "line" && (
+                <select
+                  className="select-input"
+                  style={{ minWidth: 155, padding: "4px 8px", fontSize: 12 }}
+                  value={activeLineId}
+                  onChange={(e) => setActiveLineId(e.target.value)}
+                >
+                  {RINK_LINE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               )}
             </div>
+
+            <span style={{ color: "#cbd5e1", fontSize: 12 }}>
+              {calibSubMode === "line"
+                ? "Drag along the selected ice line on the video (drag endpoints anytime to refine)."
+                : pendingVideoPt
+                ? `Click the matching landmark on the 2D RINK for Pin #${draftPoints.length + 1}`
+                : "Click video → click 2D rink. Drag any pin on either side to adjust live · Right-click to delete."}
+            </span>
+
+            {previewErr !== null && (
+              <span className="pill ok">Live Preview: {previewErr}px err</span>
+            )}
+            {previewTripod && (
+              <span className="pill">
+                3D Cam: X={previewTripod.x_m}m · +{(previewTripod.y_m - 30).toFixed(1)}m back · Z={previewTripod.z_m}m
+              </span>
+            )}
           </div>
 
           <div className="btn-group">
@@ -620,15 +683,17 @@ export default function App() {
               className="btn btn-sm"
               onClick={() => {
                 if (pendingVideoPt) setPendingVideoPt(null);
+                else if (calibSubMode === "line" && draftLines.length > 0)
+                  setDraftLines((lns) => lns.slice(0, -1));
                 else setDraftPoints((pts) => pts.slice(0, -1));
               }}
-              disabled={!pendingVideoPt && draftPoints.length === 0}
+              disabled={!pendingVideoPt && draftPoints.length === 0 && draftLines.length === 0}
             >
-              <RotateCcw size={13} /> Undo Pin
+              <RotateCcw size={13} /> Undo
             </button>
             <button
               className="btn btn-primary btn-sm"
-              disabled={draftPoints.length < 4 || savingAnchor}
+              disabled={draftPoints.length + draftLines.length < 4 || savingAnchor}
               onClick={handleApplyAnchor}
             >
               <Check size={13} /> {savingAnchor ? "Solving..." : "Lock Anchor & Re-Track Shot"}
@@ -639,6 +704,7 @@ export default function App() {
                 setCalibrating(false);
                 setPendingVideoPt(null);
                 setDraftPoints([]);
+                setDraftLines([]);
                 setPreviewH(null);
               }}
             >
@@ -737,9 +803,33 @@ export default function App() {
                   teamColors={teamColors}
                   overrides={overrides}
                   calibrating={calibrating}
+                  calibSubMode={calibSubMode}
+                  activeLineId={activeLineId}
                   pendingVideoPt={pendingVideoPt}
                   draftPoints={draftPoints}
+                  draftLines={draftLines}
+                  perPointErrs={previewPointErrs}
                   onClickVideo={(imgX, imgY) => setPendingVideoPt({ x: imgX, y: imgY })}
+                  onMovePointVideo={(idx, imgX, imgY) =>
+                    setDraftPoints((prev) =>
+                      prev.map((p, i) => (i === idx ? { ...p, img_x: imgX, img_y: imgY } : p))
+                    )
+                  }
+                  onDeletePoint={(idx) =>
+                    setDraftPoints((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                  onAddLine={(ln) => setDraftLines((prev) => [...prev, ln])}
+                  onMoveLineEndpoint={(idx, end, imgX, imgY) =>
+                    setDraftLines((prev) =>
+                      prev.map((l, i) =>
+                        i === idx
+                          ? end === 1
+                            ? { ...l, img_x1: imgX, img_y1: imgY }
+                            : { ...l, img_x2: imgX, img_y2: imgY }
+                          : l
+                      )
+                    )
+                  }
                 />
               </div>
 
@@ -971,6 +1061,8 @@ export default function App() {
               <div className="rink-stage">
                 <RinkCanvas
                   rink={data.rink}
+                  videoWidth={data.width}
+                  videoHeight={data.height}
                   frames={data.frames}
                   currentFrameIdx={currentFrameIdx}
                   fps={data.fps}
@@ -982,12 +1074,15 @@ export default function App() {
                   showSpeeds={showSpeeds}
                   showHeatmap={showHeatmap}
                   showRefs={showRefs}
+                  showCameraFov={showCameraFov}
+                  overrideH={previewH}
                   drawTool={drawTool}
                   drawColor={drawColor}
                   shapes={shapes}
                   onAddShape={(sh) => setShapes((prev) => [...prev, sh])}
                   calibrating={calibrating}
                   awaitingRinkClick={Boolean(pendingVideoPt)}
+                  activeLineId={calibrating && calibSubMode === "line" ? activeLineId : null}
                   draftPoints={draftPoints}
                   onClickRinkLandmark={(rinkX, rinkY, label) => {
                     if (!pendingVideoPt) return;
@@ -1003,6 +1098,13 @@ export default function App() {
                     ]);
                     setPendingVideoPt(null);
                   }}
+                  onMovePointRink={(idx, rinkX, rinkY, label) =>
+                    setDraftPoints((prev) =>
+                      prev.map((p, i) =>
+                        i === idx ? { ...p, rink_x: rinkX, rink_y: rinkY, label } : p
+                      )
+                    )
+                  }
                 />
 
                 <div className="toolbar-row">
@@ -1058,6 +1160,13 @@ export default function App() {
                   </div>
 
                   <div className="btn-group">
+                    <button
+                      className={`btn btn-sm ${showCameraFov ? "active" : ""}`}
+                      onClick={() => setShowCameraFov((v) => !v)}
+                      title="Highlight the exact visible ice area seen by the camera"
+                    >
+                      Cam FOV
+                    </button>
                     <button
                       className={`btn btn-sm ${showTrails ? "active" : ""}`}
                       onClick={() => setShowTrails((v) => !v)}

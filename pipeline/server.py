@@ -23,6 +23,11 @@ from pipeline.arena_memory import (
     save_arena_views,
 )
 from pipeline.homography import ManualAnchor, solve_manual_anchor_homography
+from pipeline.ptz_camera import (
+    LineCorrespondence,
+    estimate_3d_tripod_from_homographies,
+    solve_mixed_points_and_lines,
+)
 from pipeline.recalibrate import (
     ANCHORS_FILENAME,
     CACHE_FILENAME,
@@ -62,17 +67,28 @@ class AnchorPoint(BaseModel):
     img_y: float
     rink_x: float
     rink_y: float
+    label: str | None = None
+
+
+class AnchorLine(BaseModel):
+    line_id: str
+    img_x1: float
+    img_y1: float
+    img_x2: float
+    img_y2: float
 
 
 class ManualAnchorRequest(BaseModel):
     frame: int
-    points: list[AnchorPoint]
+    points: list[AnchorPoint] = []
+    lines: list[AnchorLine] = []
 
 
 class PreviewHomographyRequest(BaseModel):
     width: int
     height: int
-    points: list[AnchorPoint]
+    points: list[AnchorPoint] = []
+    lines: list[AnchorLine] = []
 
 
 class AddArenaViewRequest(BaseModel):
@@ -161,28 +177,40 @@ def save_overrides(clip_id: str, payload: OverridesPayload) -> dict[str, Any]:
 
 @app.post("/api/preview-homography")
 def preview_homography(req: PreviewHomographyRequest) -> dict[str, Any]:
-    """Compute a live homography preview from >= 4 clicked pairs in < 2ms (before locking anchor)."""
-    if len(req.points) < 4:
-        raise HTTPException(status_code=400, detail="Need at least 4 correspondence points")
-    ma = ManualAnchor(
-        frame_idx=0,
-        correspondences=[(p.img_x, p.img_y, p.rink_x, p.rink_y) for p in req.points],
-    )
-    solved = solve_manual_anchor_homography(ma, req.width, req.height)
-    if solved is None or solved.H_rink_to_img is None:
-        raise HTTPException(status_code=422, detail="Points are collinear or degenerate")
+    """Compute live homography preview + per-point pixel errors + 3D tripod estimate from points & drawn lines."""
+    pts = [(p.img_x, p.img_y, p.rink_x, p.rink_y) for p in req.points]
+    lns = [
+        LineCorrespondence(ln.line_id, ln.img_x1, ln.img_y1, ln.img_x2, ln.img_y2)
+        for ln in req.lines
+    ]
+    solved = solve_mixed_points_and_lines(pts, lns, req.width, req.height)
+    if solved is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Need at least 4 well-spread constraints (points + intersecting rink lines)",
+        )
+    H_i2r, H_r2i, med_err, per_pt_errs = solved
+    tripod = None
+    try:
+        model, _, _ = estimate_3d_tripod_from_homographies([H_r2i], req.width, req.height)
+        tripod = {"x_m": model.position_m[0], "y_m": model.position_m[1], "z_m": model.position_m[2]}
+    except Exception:
+        pass
     return {
-        "H_r2i": [round(float(v), 6) for v in solved.H_rink_to_img.ravel()],
-        "reproj_err_px": round(solved.reproj_err_px, 1),
+        "H_r2i": [round(float(v), 6) for v in H_r2i.ravel()],
+        "H_i2r": [round(float(v), 6) for v in H_i2r.ravel()],
+        "reproj_err_px": med_err,
+        "per_point_errs": per_pt_errs,
+        "tripod_3d": tripod,
     }
 
 
 @app.post("/api/clips/{clip_id}/anchors")
 def upsert_anchor(clip_id: str, req: ManualAnchorRequest) -> dict[str, Any]:
-    """Save a manual keyframe anchor and immediately recalibrate the shot in < 1 second."""
+    """Save a manual keyframe anchor (points + drawn lines) and recalibrate the shot in < 1s."""
     d = _safe_clip_dir(clip_id)
-    if len(req.points) < 4:
-        raise HTTPException(status_code=400, detail="Need at least 4 correspondence points")
+    if len(req.points) + len(req.lines) < 4:
+        raise HTTPException(status_code=400, detail="Need at least 4 constraints (points + lines)")
     if not (d / CACHE_FILENAME).exists():
         raise HTTPException(
             status_code=409,
@@ -198,6 +226,7 @@ def upsert_anchor(clip_id: str, req: ManualAnchorRequest) -> dict[str, Any]:
         {
             "frame": int(req.frame),
             "points": [p.model_dump() for p in req.points],
+            "lines": [ln.model_dump() for ln in req.lines],
         }
     )
     existing.sort(key=lambda a: int(a["frame"]))
