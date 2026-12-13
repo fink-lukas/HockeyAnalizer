@@ -207,7 +207,7 @@ def run_pipeline(
         video_path,
         scene_cuts,
         max_frames=actual_frames,
-        max_prop_steps=max(20, int(round(fps * 1.6))),
+        max_prop_steps=max(15, int(round(fps * 1.0))),
     )
     smoothed_homographies = smooth_homographies_offline(
         propagated_homographies,

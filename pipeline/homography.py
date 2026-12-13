@@ -61,15 +61,25 @@ def _is_well_conditioned(
     if svals[1] < 1.2:
         return False
 
-    # Check orientation via Jacobian at image center:
-    # Standard broadcast cam: +x_img -> +x_rink (dx[0] > 0) AND +y_img -> +y_rink (dy[1] > 0).
-    # Checking both signs explicitly rejects 180-degree rotated left/right end-zone confusions!
+    # Check orientation & skew via Jacobian at image center:
+    # Standard broadcast cam looks across the rink from near side -> far side:
+    #   +x_img moves primarily along +x_rink (length), +y_img primarily along +y_rink (width).
+    # Rejects 180-deg flips, mirror flips, AND 90-deg skewed/mis-indexed end-zone fits.
     cx, cy = img_w * 0.5, img_h * 0.55
     p0 = project_points(H_img_to_rink, np.array([[cx, cy], [cx + 20.0, cy], [cx, cy + 20.0]]))
     dx = p0[1] - p0[0]
     dy = p0[2] - p0[0]
     det = dx[0] * dy[1] - dx[1] * dy[0]
     if det <= 0.0 or dx[0] <= 0.0 or dy[1] <= 0.0:
+        return False
+    if abs(dx[1]) > 0.85 * dx[0] or abs(dy[0]) > 1.35 * dy[1]:
+        return False
+    norm_dx = float(np.linalg.norm(dx))
+    norm_dy = float(np.linalg.norm(dy))
+    if norm_dx < 1e-6 or norm_dy < 1e-6:
+        return False
+    cos_angle = abs(float(np.dot(dx, dy)) / (norm_dx * norm_dy))
+    if cos_angle > 0.72:
         return False
 
     # Image center must map reasonably close to the rink
@@ -251,9 +261,14 @@ def propagate_homographies_with_optical_flow(
                         good = st.ravel() == 1
                         p0 = pts0[good].reshape(-1, 2)
                         p1 = pts1[good].reshape(-1, 2)
-                        if len(p0) >= 12:
-                            H_s, mask = cv2.findHomography(p0, p1, cv2.USAC_MAGSAC, 3.0)
-                            if H_s is not None and mask is not None and int(mask.sum()) >= 10:
+                        if len(p0) >= 20:
+                            H_s, mask = cv2.findHomography(p0, p1, cv2.USAC_MAGSAC, 2.5)
+                            if (
+                                H_s is not None
+                                and mask is not None
+                                and int(mask.sum()) >= 18
+                                and (float(mask.sum()) / len(p0)) >= 0.45
+                            ):
                                 H_full = S_inv @ H_s @ S
                                 inter_H[f_idx - 1] = H_full / H_full[2, 2]
             prev_gray = gray
@@ -343,6 +358,20 @@ def propagate_homographies_with_optical_flow(
                 H_r2i = np.linalg.inv(H_new)
                 H_r2i = H_r2i / H_r2i[2, 2]
                 H_new = H_new / H_new[2, 2]
+                # Validate propagated homography orientation & bounds so drift never produces garbage
+                p0 = project_points(H_new, np.array([[img_w * 0.5, img_h * 0.55], [img_w * 0.5 + 20.0, img_h * 0.55], [img_w * 0.5, img_h * 0.55 + 20.0]]))
+                dx = p0[1] - p0[0]
+                dy = p0[2] - p0[0]
+                det = dx[0] * dy[1] - dx[1] * dy[0]
+                if (
+                    det <= 0.0
+                    or dx[0] <= 0.0
+                    or dy[1] <= 0.0
+                    or abs(dx[1]) > 0.85 * dx[0]
+                    or abs(dy[0]) > 1.35 * dy[1]
+                    or not (-10.0 <= p0[0, 0] <= 70.0 and -10.0 <= p0[0, 1] <= 40.0)
+                ):
+                    continue
                 out[i] = FrameHomography(
                     frame_idx=i,
                     valid=True,
@@ -505,18 +534,30 @@ def smooth_homographies_offline(
     return result
 
 
-def detect_scene_cuts(frames_bgr_iter_fn, threshold: float = 0.42) -> set[int]:
-    """Lightweight HSV histogram-correlation broadcast scene-cut detector."""
+def detect_scene_cuts(
+    frames_bgr_iter_fn,
+    hist_threshold: float = 0.36,
+    l1_threshold: float = 24.0,
+) -> set[int]:
+    """Combined spatial-L1 + HSV histogram broadcast scene-cut detector.
+
+    Spatial L1 catches hard angle cuts between two mostly-white-ice cameras (e.g. main cam <-> behind-net)
+    that global color histograms alone often miss.
+    """
     cuts: set[int] = set()
     prev_hist = None
+    prev_gray = None
     for idx, frame in frames_bgr_iter_fn():
         small = cv2.resize(frame, (160, 90))
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
         hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
         cv2.normalize(hist, hist)
-        if prev_hist is not None:
-            diff = cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA)
-            if diff > threshold:
+        if prev_hist is not None and prev_gray is not None:
+            h_diff = cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA)
+            l1_diff = float(np.mean(np.abs(gray - prev_gray)))
+            if h_diff > hist_threshold or l1_diff > l1_threshold:
                 cuts.add(idx)
         prev_hist = hist
+        prev_gray = gray
     return cuts

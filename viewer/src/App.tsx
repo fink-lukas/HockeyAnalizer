@@ -274,6 +274,7 @@ export default function App() {
           <select
             className="select-input"
             value={activeClipId}
+            onFocus={() => fetchClips()}
             onChange={(e) => setActiveClipId(e.target.value)}
           >
             {clips.length === 0 && <option value="">No processed clips yet</option>}

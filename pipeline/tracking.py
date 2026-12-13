@@ -98,14 +98,14 @@ def _make_display_color(rgb: np.ndarray) -> str:
     r, g, b = [float(v) for v in rgb]
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     sat = max(r, g, b) - min(r, g, b)
-    if lum > 175 and sat < 35:
-        return "#f8fafc"  # Crisp white jersey
-    if lum < 45 and sat < 25:
+    if lum > 138 and sat < 38:
+        return "#f8fafc"  # Crisp white jersey under dim/arena lighting
+    if lum < 65 and sat < 30:
         return "#1e293b"  # Crisp dark/black jersey
-    # Slightly boost visibility for colored jerseys
+    # Boost visibility for colored jerseys
     hsv = cv2.cvtColor(np.uint8([[[b, g, r]]]), cv2.COLOR_BGR2HSV)[0, 0].astype(np.float32)
-    hsv[1] = min(255.0, hsv[1] * 1.25)
-    hsv[2] = max(140.0, min(245.0, hsv[2] * 1.15))
+    hsv[1] = min(255.0, max(130.0, hsv[1] * 1.45))
+    hsv[2] = max(145.0, min(245.0, hsv[2] * 1.25))
     bgr_out = cv2.cvtColor(np.uint8([[hsv]]), cv2.COLOR_HSV2BGR)[0, 0]
     return _rgb_to_hex(np.array([bgr_out[2], bgr_out[1], bgr_out[0]]))
 
