@@ -2,12 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowRight,
+  BookmarkPlus,
   Check,
   Circle,
   Crosshair,
   Flame,
   Gauge,
   Grid,
+  MapPin,
   MousePointer2,
   Pause,
   Pencil,
@@ -24,6 +26,7 @@ import { RinkCanvas } from "./components/RinkCanvas";
 import { VideoOverlayCanvas } from "./components/VideoOverlayCanvas";
 import {
   AnchorPoint,
+  ArenaProfile,
   ClipListItem,
   ClipOverrides,
   DrawTool,
@@ -138,6 +141,12 @@ export default function App() {
   const [savingAnchor, setSavingAnchor] = useState(false);
   const [calibMsg, setCalibMsg] = useState<string | null>(null);
 
+  // Arena Visual Memory State
+  const [arenas, setArenas] = useState<ArenaProfile[]>([]);
+  const [selectedArenaId, setSelectedArenaId] = useState<string>("");
+  const [newArenaName, setNewArenaName] = useState<string>("");
+  const [applyingArena, setApplyingArena] = useState(false);
+
   const [uploadJob, setUploadJob] = useState<{
     job_id: string;
     clip_id: string;
@@ -163,9 +172,20 @@ export default function App() {
     }
   }, []);
 
+  const fetchArenas = useCallback(async () => {
+    const res = await fetch("/api/arenas");
+    if (!res.ok) return;
+    const list: ArenaProfile[] = await res.json();
+    setArenas(list);
+    if (list.length > 0) {
+      setSelectedArenaId((prev) => prev || list[0].arena_id);
+    }
+  }, []);
+
   useEffect(() => {
     fetchClips();
-  }, [fetchClips]);
+    fetchArenas();
+  }, [fetchClips, fetchArenas]);
 
   useEffect(() => {
     if (!activeClipId) return;
@@ -403,6 +423,67 @@ export default function App() {
     }
   };
 
+  const handleSaveFrameToArena = async () => {
+    if (!data || !activeClipId) return;
+    const arenaName =
+      newArenaName.trim() ||
+      arenas.find((a) => a.arena_id === selectedArenaId)?.name ||
+      activeClipId;
+    const res = await fetch("/api/arenas/add-view", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        arena_name: arenaName,
+        clip_id: activeClipId,
+        frame: currentFrameIdx,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Failed to save arena view" }));
+      setCalibMsg(err.detail || "Failed to save arena view");
+      return;
+    }
+    const meta: ArenaProfile = await res.json();
+    setNewArenaName("");
+    setSelectedArenaId(meta.arena_id);
+    await fetchArenas();
+    setCalibMsg(
+      `Saved F${currentFrameIdx} to Arena Profile "${meta.name}" (${meta.view_count} views). Click "Apply Arena" to auto-calibrate the whole clip/game!`
+    );
+  };
+
+  const handleApplyArena = async (arenaId: string | null) => {
+    if (!activeClipId) return;
+    setApplyingArena(true);
+    setCalibMsg(
+      arenaId
+        ? `Running RootSIFT Arena Visual Memory "${arenaId}" across full clip...`
+        : "Reverting to automatic keypoint calibration..."
+    );
+    try {
+      const res = await fetch(`/api/clips/${activeClipId}/apply-arena`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ arena_id: arenaId, stride: 6 }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: "Arena localization failed" }));
+        setCalibMsg(err.detail || "Arena localization failed");
+        return;
+      }
+      const updated: TracksPayload = await res.json();
+      setData(updated);
+      setCalibMsg(
+        arenaId
+          ? `Arena "${arenaId}" localized ${updated.summary.coverage_pct}% of clip (${updated.summary.median_reproj_err_px ?? "—"}px err · ${updated.summary.stabilized_jitter_cm ?? "—"}cm jitter)!`
+          : "Reverted to automatic SHL keypoint calibration."
+      );
+      fetchClips(activeClipId);
+    } finally {
+      setApplyingArena(false);
+    }
+  };
+
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -523,8 +604,8 @@ export default function App() {
               <strong>Calibrating Frame F{currentFrameIdx}</strong>
               <span style={{ marginLeft: 10, color: "#cbd5e1" }}>
                 {pendingVideoPt
-                  ? `Step 2: Click the matching IIHF landmark on the 2D RINK (snaps automatically) for Pin #${draftPoints.length + 1}`
-                  : `Step 1: Click a clear ice landmark on the VIDEO (faceoff dot, blue line × boards, goal post) — ${draftPoints.length}/4+ placed`}
+                  ? `Step 2: Click the matching landmark on the 2D RINK (56 IIHF snap points) for Pin #${draftPoints.length + 1}`
+                  : `Step 1: Click a clear ice landmark on the VIDEO — ${draftPoints.length} placed (4 min, 6–10 spread out = sharpest fit!)`}
               </span>
               {previewErr !== null && (
                 <span className="pill ok" style={{ marginLeft: 10 }}>
@@ -731,6 +812,71 @@ export default function App() {
                         {rate}×
                       </button>
                     ))}
+                  </div>
+                </div>
+
+                {/* Arena Visual Memory Bar: calibrate 2-3 views ONCE per arena -> 0 clicks per full 60-min game! */}
+                <div className="arena-bar">
+                  <div className="btn-group">
+                    <MapPin size={14} color="#38bdf8" />
+                    <strong style={{ fontSize: 12 }}>Arena Memory</strong>
+                    <select
+                      className="select-input"
+                      style={{ minWidth: 185, padding: "4px 8px", fontSize: 12 }}
+                      value={selectedArenaId}
+                      onFocus={() => fetchArenas()}
+                      onChange={(e) => setSelectedArenaId(e.target.value)}
+                    >
+                      {arenas.length === 0 && <option value="">No saved arenas yet</option>}
+                      {arenas.map((a) => (
+                        <option key={a.arena_id} value={a.arena_id}>
+                          {a.name} ({a.view_count} {a.view_count === 1 ? "view" : "views"})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn btn-primary btn-sm"
+                      disabled={!selectedArenaId || !data.has_cache || applyingArena}
+                      onClick={() => handleApplyArena(selectedArenaId)}
+                      title="Auto-localize the ENTIRE clip/game against this arena's static ad/board memory (0.5px accuracy)"
+                    >
+                      {applyingArena ? "Localizing..." : "Apply Arena"}
+                    </button>
+                    {data.arena_id && (
+                      <button
+                        className="btn btn-sm"
+                        disabled={applyingArena}
+                        onClick={() => handleApplyArena(null)}
+                        title="Clear Arena Memory and revert to auto keypoints"
+                      >
+                        Reset Auto
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="btn-group">
+                    <input
+                      type="text"
+                      placeholder="New arena name (optional)"
+                      value={newArenaName}
+                      onChange={(e) => setNewArenaName(e.target.value)}
+                      style={{
+                        width: 165,
+                        padding: "4px 8px",
+                        borderRadius: 6,
+                        border: "1px solid var(--border)",
+                        background: "var(--panel)",
+                        fontSize: 12,
+                      }}
+                    />
+                    <button
+                      className="btn btn-sm"
+                      disabled={!currentFrame?.valid}
+                      onClick={handleSaveFrameToArena}
+                      title="Add this calibrated frame's static ads/boards to the Arena Profile (save 2-3 views: Left, Center, Right once per season!)"
+                    >
+                      <BookmarkPlus size={13} /> Save Frame to Arena
+                    </button>
                   </div>
                 </div>
 

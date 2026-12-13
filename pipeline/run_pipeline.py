@@ -75,6 +75,7 @@ def run_pipeline(
     max_frames: int | None = None,
     kp_conf: float = 0.38,
     det_conf: float = 0.25,
+    arena_id: str | None = None,
     render_debug: bool = False,
     progress_cb=None,
 ) -> Path:
@@ -225,8 +226,25 @@ def run_pipeline(
     _ensure_browser_mp4(video_path, out_dir / "source.mp4")
 
     _report("solve", 92.0, "Solving stabilized homographies, projecting players, and scoring physics health")
+    arena_homs = None
+    if arena_id:
+        from pipeline.arena_memory import load_arena_views, localize_video_against_arena
+
+        views = load_arena_views(arena_id)
+        if views:
+            _report("arena", 88.0, f"Localizing against Arena Visual Memory '{arena_id}' ({len(views)} views)")
+            arena_homs = localize_video_against_arena(
+                out_dir / "source.mp4", views, cache["player_boxes_by_frame"], actual_frames, stride=6
+            )
+            cache["arena_homographies"] = arena_homs
+            cache["arena_id"] = arena_id
+            with (out_dir / CACHE_FILENAME).open("wb") as fp:
+                pickle.dump(cache, fp, protocol=pickle.HIGHEST_PROTOCOL)
+
     elapsed = round(time.time() - t0, 1)
-    payload = build_tracks_payload_from_cache(out_dir, cache, processing_time_s=elapsed)
+    payload = build_tracks_payload_from_cache(
+        out_dir, cache, processing_time_s=elapsed, arena_homographies=arena_homs, arena_id=arena_id
+    )
     s = payload["summary"]
     _report(
         "done",
@@ -242,10 +260,11 @@ def main() -> None:
     parser.add_argument("video", type=Path, help="Input broadcast video file (.mp4/.mkv/.mov)")
     parser.add_argument("--out", type=Path, default=None, help="Output directory (default: data/runs/<stem>)")
     parser.add_argument("--max-frames", type=int, default=None, help="Optional frame limit for quick tests")
+    parser.add_argument("--arena", type=str, default=None, help="Optional Arena Profile ID for zero-drift RootSIFT localization")
     args = parser.parse_args()
 
     out_dir = args.out or (Path("data/runs") / args.video.stem)
-    run_pipeline(args.video, out_dir, max_frames=args.max_frames)
+    run_pipeline(args.video, out_dir, max_frames=args.max_frames, arena_id=args.arena)
 
 
 if __name__ == "__main__":

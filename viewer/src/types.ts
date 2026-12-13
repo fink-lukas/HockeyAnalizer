@@ -101,12 +101,20 @@ export interface SavedManualAnchor {
   points: AnchorPoint[];
 }
 
+export interface ArenaProfile {
+  arena_id: string;
+  name: string;
+  view_count: number;
+  views: { view_id: string; source_clip: string; frame_idx: number; features: number }[];
+}
+
 export interface TracksPayload {
   clip_id: string;
   source_name: string;
   video_file: string;
   debug_video_file: string | null;
   has_cache?: boolean;
+  arena_id?: string | null;
   fps: number;
   width: number;
   height: number;

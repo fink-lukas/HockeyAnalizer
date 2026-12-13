@@ -15,8 +15,21 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from pipeline.arena_memory import (
+    create_reference_view,
+    list_arenas,
+    load_arena_views,
+    safe_arena_id,
+    save_arena_views,
+)
 from pipeline.homography import ManualAnchor, solve_manual_anchor_homography
-from pipeline.recalibrate import ANCHORS_FILENAME, CACHE_FILENAME, recalibrate_clip, save_manual_anchors
+from pipeline.recalibrate import (
+    ANCHORS_FILENAME,
+    CACHE_FILENAME,
+    apply_arena_to_clip,
+    recalibrate_clip,
+    save_manual_anchors,
+)
 from pipeline.run_pipeline import run_pipeline
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -60,6 +73,17 @@ class PreviewHomographyRequest(BaseModel):
     width: int
     height: int
     points: list[AnchorPoint]
+
+
+class AddArenaViewRequest(BaseModel):
+    arena_name: str
+    clip_id: str
+    frame: int
+
+
+class ApplyArenaRequest(BaseModel):
+    arena_id: str | None = None
+    stride: int = 6
 
 
 def _safe_clip_dir(clip_id: str) -> Path:
@@ -194,6 +218,74 @@ def delete_anchor(clip_id: str, frame_idx: int) -> dict[str, Any]:
         save_manual_anchors(d, existing)
     if (d / CACHE_FILENAME).exists():
         recalibrate_clip(d)
+    return _load_clip_response(d)
+
+
+@app.get("/api/arenas")
+def get_arenas() -> list[dict[str, Any]]:
+    return list_arenas()
+
+
+@app.post("/api/arenas/add-view")
+def add_arena_view(req: AddArenaViewRequest) -> dict[str, Any]:
+    """Save the current calibrated frame's static RootSIFT features into an Arena Profile."""
+    import pickle
+    import cv2
+    import numpy as np
+
+    d = _safe_clip_dir(req.clip_id)
+    tracks = json.loads((d / "tracks.json").read_text(encoding="utf-8"))
+    if not (0 <= req.frame < len(tracks["frames"])):
+        raise HTTPException(status_code=400, detail="Frame out of range")
+    fr_data = tracks["frames"][req.frame]
+    if not fr_data.get("valid") or not fr_data.get("H_r2i"):
+        raise HTTPException(status_code=400, detail="Current frame is not calibrated yet")
+
+    H_r2i = np.array(fr_data["H_r2i"], dtype=np.float64).reshape(3, 3)
+    H_i2r = np.linalg.inv(H_r2i)
+    H_i2r = H_i2r / H_i2r[2, 2]
+
+    cap = cv2.VideoCapture(str(d / "source.mp4"))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, req.frame)
+    ok, frame_bgr = cap.read()
+    cap.release()
+    if not ok:
+        raise HTTPException(status_code=500, detail="Could not read video frame")
+
+    player_boxes = None
+    cache_path = d / CACHE_FILENAME
+    if cache_path.exists():
+        with cache_path.open("rb") as fp:
+            cache = pickle.load(fp)
+        player_boxes = cache.get("player_boxes_by_frame", {}).get(req.frame)
+
+    aid = safe_arena_id(req.arena_name)
+    views = load_arena_views(aid)
+    view_id = f"{req.clip_id}_f{req.frame}"
+    views = [v for v in views if v.view_id != view_id]
+    new_view = create_reference_view(
+        frame_bgr,
+        H_i2r,
+        source_clip=req.clip_id,
+        frame_idx=req.frame,
+        player_boxes=player_boxes,
+        view_id=view_id,
+    )
+    views.append(new_view)
+    meta = save_arena_views(aid, req.arena_name, views)
+    return meta
+
+
+@app.post("/api/clips/{clip_id}/apply-arena")
+def apply_arena(clip_id: str, req: ApplyArenaRequest) -> dict[str, Any]:
+    """Auto-localize an entire clip against a saved Arena Visual Memory profile (zero clicks!)."""
+    d = _safe_clip_dir(clip_id)
+    try:
+        apply_arena_to_clip(d, req.arena_id, stride=max(2, min(15, req.stride)))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return _load_clip_response(d)
 
 

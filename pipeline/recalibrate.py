@@ -79,6 +79,8 @@ def build_tracks_payload_from_cache(
     cache: dict[str, Any],
     manual_anchors: list[ManualAnchor] | None = None,
     processing_time_s: float = 0.0,
+    arena_homographies: list[FrameHomography] | None = None,
+    arena_id: str | None = None,
 ) -> dict[str, Any]:
     """Solve stabilized homographies, project cached detections, score physics health, and write tracks.json."""
     t0 = time.time()
@@ -86,7 +88,13 @@ def build_tracks_payload_from_cache(
     img_w: int = cache["width"]
     img_h: int = cache["height"]
     actual_frames: int = cache["actual_frames"]
-    raw_homographies: list[FrameHomography] = cache["raw_homographies"]
+    # Prefer Arena Visual Memory homographies when present (0.5px RootSIFT static-ad lock!)
+    base_homographies: list[FrameHomography] = (
+        arena_homographies
+        if arena_homographies is not None
+        else cache.get("arena_homographies") or cache["raw_homographies"]
+    )
+    active_arena_id = arena_id if arena_id is not None else cache.get("arena_id")
     inter_M: dict[int, np.ndarray] = cache["inter_M"]
     scene_cuts: set[int] = cache["scene_cuts"]
     raw_dets_by_frame: dict[int, list[dict[str, Any]]] = cache["raw_dets_by_frame"]
@@ -108,14 +116,14 @@ def build_tracks_payload_from_cache(
                 fh.num_keypoints,
                 fh.num_inliers,
             )
-            for fh in raw_homographies
+            for fh in base_homographies
         ],
         img_w,
         img_h,
     )
 
     smoothed_homographies = stabilize_homographies_globally(
-        raw_homographies,
+        base_homographies,
         inter_M,
         scene_cuts,
         player_boxes_by_frame,
@@ -271,6 +279,7 @@ def build_tracks_payload_from_cache(
         "video_file": "source.mp4",
         "debug_video_file": "debug.mp4" if (out_dir / "debug.mp4").exists() else None,
         "has_cache": True,
+        "arena_id": active_arena_id,
         "fps": round(fps, 3),
         "width": img_w,
         "height": img_h,
@@ -320,3 +329,45 @@ def recalibrate_clip(out_dir: Path) -> dict[str, Any]:
     with cache_path.open("rb") as fp:
         cache = pickle.load(fp)
     return build_tracks_payload_from_cache(out_dir, cache)
+
+
+def apply_arena_to_clip(out_dir: Path, arena_id: str | None, stride: int = 6) -> dict[str, Any]:
+    """Run RootSIFT Arena Visual Memory localization on a cached clip (or clear arena if arena_id is None)."""
+    from pipeline.arena_memory import load_arena_views, localize_video_against_arena
+
+    cache_path = out_dir / CACHE_FILENAME
+    if not cache_path.exists():
+        raise FileNotFoundError(f"Clip '{out_dir.name}' has no cache.")
+    with cache_path.open("rb") as fp:
+        cache = pickle.load(fp)
+
+    if not arena_id:
+        cache.pop("arena_homographies", None)
+        cache.pop("arena_id", None)
+        with cache_path.open("wb") as fp:
+            pickle.dump(cache, fp, protocol=pickle.HIGHEST_PROTOCOL)
+        return build_tracks_payload_from_cache(out_dir, cache)
+
+    views = load_arena_views(arena_id)
+    if not views:
+        raise ValueError(f"Arena '{arena_id}' has no saved reference views.")
+
+    video_path = out_dir / "source.mp4"
+    if not video_path.exists():
+        raise FileNotFoundError(f"Missing source.mp4 in {out_dir}")
+
+    arena_homs = localize_video_against_arena(
+        video_path,
+        views,
+        cache["player_boxes_by_frame"],
+        cache["actual_frames"],
+        stride=stride,
+    )
+    cache["arena_homographies"] = arena_homs
+    cache["arena_id"] = arena_id
+    with cache_path.open("wb") as fp:
+        pickle.dump(cache, fp, protocol=pickle.HIGHEST_PROTOCOL)
+
+    return build_tracks_payload_from_cache(
+        out_dir, cache, arena_homographies=arena_homs, arena_id=arena_id
+    )
