@@ -303,12 +303,14 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
         ctx.strokeRect(x1 * sx, y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy);
 
         const jersey = overrides.jersey_numbers[String(p.id)];
-        const tag = jersey ? `#${jersey}` : `#${p.id % 100}`;
-        ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
-        ctx.fillRect(x1 * sx, Math.max(0, y1 * sy - 15), 34, 14);
-        ctx.fillStyle = col;
-        ctx.font = "700 10px ui-monospace, monospace";
-        ctx.fillText(tag, x1 * sx + 3, Math.max(10, y1 * sy - 5));
+        if (jersey || p.role === "goaltender" || p.role === "referee") {
+          const tag = jersey ? `#${jersey}` : p.role === "goaltender" ? "G" : "REF";
+          ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+          ctx.fillRect(x1 * sx, Math.max(0, y1 * sy - 15), 32, 14);
+          ctx.fillStyle = col;
+          ctx.font = "700 10px ui-monospace, monospace";
+          ctx.fillText(tag, x1 * sx + 3, Math.max(10, y1 * sy - 5));
+        }
       }
     }
 

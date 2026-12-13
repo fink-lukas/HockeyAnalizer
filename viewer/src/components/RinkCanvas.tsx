@@ -613,7 +613,7 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
         ctx.lineWidth = p.role === "goaltender" ? 2.6 : 1.8;
         ctx.stroke();
 
-        // Label inside dot (jersey override or short track id / G / R)
+        // Clean player marker: only show manual jersey # (or G/R role badge) — hide noisy raw tracker IDs!
         const jersey = overrides.jersey_numbers[String(p.id)];
         const label = jersey
           ? jersey
@@ -621,12 +621,14 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
           ? "G"
           : p.role === "referee"
           ? "R"
-          : String(p.id % 100);
-        ctx.fillStyle = hexLuminance(fillCol) > 155 ? "#0f172a" : "#ffffff";
-        ctx.font = `700 ${Math.max(9, Math.round(rad * 1.05))}px Inter, sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(label, px, py + 0.5);
+          : "";
+        if (label) {
+          ctx.fillStyle = hexLuminance(fillCol) > 155 ? "#0f172a" : "#ffffff";
+          ctx.font = `700 ${Math.max(9, Math.round(rad * 1.05))}px Inter, sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, px, py + 0.5);
+        }
 
         // Optional speed pill underneath
         if (showSpeeds && p.role === "player" && p.speed_kmh >= 2.0) {
