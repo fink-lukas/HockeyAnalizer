@@ -191,6 +191,67 @@ def classify_teams_whole_clip(
     return teams_meta
 
 
+def interpolate_player_gaps(
+    detections: list[TrackDetection],
+    fps: float,
+    max_gap_s: float = 0.55,
+    min_track_frames: int = 4,
+    max_bridge_speed_mps: float = 13.0,
+) -> list[TrackDetection]:
+    """Bridge short occlusion gaps (< 0.55s) within each track and drop tiny 1-3 frame ghost false positives."""
+    by_track_seg: dict[tuple[int, int], list[TrackDetection]] = defaultdict(list)
+    for d in detections:
+        by_track_seg[(d.track_id, d.segment_id)].append(d)
+
+    max_gap_frames = max(3, int(round(fps * max_gap_s)))
+    dt = 1.0 / max(fps, 1.0)
+    out: list[TrackDetection] = []
+
+    for (_, _), seq in by_track_seg.items():
+        seq.sort(key=lambda item: item.frame_idx)
+        # Drop brief 1-3 frame ghost detections (usually ad/crowd false positives)
+        if len(seq) < min_track_frames:
+            continue
+
+        # Deduplicate same frame_idx if any
+        dedup: list[TrackDetection] = []
+        for item in seq:
+            if dedup and dedup[-1].frame_idx == item.frame_idx:
+                if item.conf > dedup[-1].conf:
+                    dedup[-1] = item
+            else:
+                dedup.append(item)
+
+        for i, d0 in enumerate(dedup):
+            out.append(d0)
+            if i + 1 >= len(dedup):
+                continue
+            d1 = dedup[i + 1]
+            gap = d1.frame_idx - d0.frame_idx
+            if 1 < gap <= max_gap_frames:
+                dist = float(np.hypot(d1.x_m - d0.x_m, d1.y_m - d0.y_m))
+                if dist <= max(1.8, max_bridge_speed_mps * gap * dt):
+                    for mid_f in range(d0.frame_idx + 1, d1.frame_idx):
+                        alpha = (mid_f - d0.frame_idx) / gap
+                        mid_bbox = [
+                            d0.bbox[k] + (d1.bbox[k] - d0.bbox[k]) * alpha for k in range(4)
+                        ]
+                        out.append(
+                            TrackDetection(
+                                frame_idx=mid_f,
+                                track_id=d0.track_id,
+                                role=d0.role,
+                                bbox=mid_bbox,
+                                conf=min(d0.conf, d1.conf) * 0.7,
+                                x_m=d0.x_m + (d1.x_m - d0.x_m) * alpha,
+                                y_m=d0.y_m + (d1.y_m - d0.y_m) * alpha,
+                                segment_id=d0.segment_id,
+                                team=d0.team,
+                            )
+                        )
+    return out
+
+
 def smooth_player_trajectories(
     detections: list[TrackDetection],
     fps: float,

@@ -339,7 +339,11 @@ def compute_player_masked_camera_motion(
     return inter_M, scene_cuts
 
 
-from pipeline.ptz_camera import LineCorrespondence, solve_mixed_points_and_lines
+from pipeline.ptz_camera import (
+    LineCorrespondence,
+    solve_mixed_points_and_lines,
+    solve_shot_ptz_trajectory,
+)
 
 
 @dataclass
@@ -473,27 +477,53 @@ def stabilize_homographies_globally(
             if float(np.median(player_counts)) < 2.0:
                 continue
 
-        # Collect keypoint-valid frames inside this shot
+        # For manually anchored shots: use true 3D Fixed-Tripod PTZ Rotation Solver (SO(3) pan/tilt/zoom + static lock)!
+        # This fits ONE shared 3D camera booth C=(X,Y,Z) across all anchors (eliminating inter-anchor skew/fighting!)
+        # and locks stationary cameras to 0.00 px drift.
         if shot_manuals:
-            kp_valid = shot_manuals
-        else:
-            kp_valid = [
-                f
-                for f in range(s0, s1 + 1)
-                if raw_homographies[f].valid and raw_homographies[f].H_img_to_rink is not None
-            ]
-            if len(kp_valid) < 3:
+            anc_frames = shot_manuals
+            anc_H_r2i = [manual_by_frame[f].H_rink_to_img for f in anc_frames if manual_by_frame[f].H_rink_to_img is not None]
+            ptz_res = solve_shot_ptz_trajectory(
+                s0, s1, anc_frames, anc_H_r2i, inter_M, img_w, img_h, fps=fps, spec=spec
+            )
+            if ptz_res is not None:
+                out_H, _ = ptz_res
+                manual_set = set(shot_manuals)
+                placed_any = False
+                for f, (H_i2r, H_r2i) in out_H.items():
+                    orig = manual_by_frame[f] if f in manual_by_frame else raw_homographies[f]
+                    result[f] = FrameHomography(
+                        frame_idx=f,
+                        valid=True,
+                        segment_id=seg_counter,
+                        H_img_to_rink=H_i2r,
+                        H_rink_to_img=H_r2i,
+                        reproj_err_px=orig.reproj_err_px if f in manual_set else -1.0,
+                        num_keypoints=orig.num_keypoints,
+                        num_inliers=orig.num_inliers,
+                        interpolated=(f not in manual_set),
+                        raw_keypoints=orig.raw_keypoints,
+                    )
+                    placed_any = True
+                if placed_any:
+                    seg_counter += 1
                 continue
 
-        # Pick reference frame r = middle manual anchor, or best auto-keypoint frame near middle
+        # Collect keypoint-valid frames inside this shot
+        kp_valid = [
+            f
+            for f in range(s0, s1 + 1)
+            if raw_homographies[f].valid and raw_homographies[f].H_img_to_rink is not None
+        ]
+        if len(kp_valid) < 3:
+            continue
+
+        # Pick reference frame r = best auto-keypoint frame near middle
         mid_f = kp_valid[len(kp_valid) // 2]
-        if shot_manuals:
-            r = mid_f
-        else:
-            r = min(
-                kp_valid,
-                key=lambda f: raw_homographies[f].reproj_err_px + 0.005 * abs(f - mid_f),
-            )
+        r = min(
+            kp_valid,
+            key=lambda f: raw_homographies[f].reproj_err_px + 0.005 * abs(f - mid_f),
+        )
 
         # Chain C_{r->t} forward and backward from r across [s0..s1]
         C_r2t: dict[int, np.ndarray] = {r: np.eye(3, dtype=np.float64)}

@@ -27,6 +27,7 @@ interface RinkCanvasProps {
   showSpeeds: boolean;
   showHeatmap: boolean;
   showRefs: boolean;
+  showPuck: boolean;
   showCameraFov: boolean;
   overrideH?: number[] | null;
   drawTool: DrawTool;
@@ -88,6 +89,7 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   showSpeeds,
   showHeatmap,
   showRefs,
+  showPuck,
   showCameraFov,
   overrideH = null,
   drawTool,
@@ -513,7 +515,7 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
       ctx.globalAlpha = 1;
 
       // Puck trail
-      if (puckTrail.length >= 2) {
+      if (showPuck && puckTrail.length >= 2) {
         ctx.strokeStyle = "#f97316";
         ctx.lineWidth = 2.5;
         ctx.globalAlpha = 0.7;
@@ -638,8 +640,8 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
         }
       }
 
-      // Puck
-      if (frame.puck) {
+      // Puck (optional toggle — off by default until TrackNetV3 puck model is added)
+      if (showPuck && frame.puck) {
         const px = mx(frame.puck.x);
         const py = my(frame.puck.y);
         ctx.save();
@@ -745,6 +747,7 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
     showSpeeds,
     showHeatmap,
     showRefs,
+    showPuck,
     showCameraFov,
     overrideH,
     shapes,

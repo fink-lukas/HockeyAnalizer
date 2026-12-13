@@ -128,6 +128,7 @@ export default function App() {
   const [showSpeeds, setShowSpeeds] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(false);
   const [showRefs, setShowRefs] = useState(true);
+  const [showPuck, setShowPuck] = useState(false);
   const [showCameraFov, setShowCameraFov] = useState(true);
 
   const [drawTool, setDrawTool] = useState<DrawTool>("select");
@@ -1074,6 +1075,7 @@ export default function App() {
                   showSpeeds={showSpeeds}
                   showHeatmap={showHeatmap}
                   showRefs={showRefs}
+                  showPuck={showPuck}
                   showCameraFov={showCameraFov}
                   overrideH={previewH}
                   drawTool={drawTool}
@@ -1190,6 +1192,13 @@ export default function App() {
                       onClick={() => setShowRefs((v) => !v)}
                     >
                       Refs
+                    </button>
+                    <button
+                      className={`btn btn-sm ${showPuck ? "active" : ""}`}
+                      onClick={() => setShowPuck((v) => !v)}
+                      title="Show experimental single-frame puck detections"
+                    >
+                      Puck
                     </button>
                   </div>
                 </div>

@@ -148,10 +148,10 @@ def estimate_3d_tripod_from_homographies(
         raise ValueError("No valid visible rink correspondences for 3D tripod estimation")
 
     n_views = len(view_corrs)
-    # Initial guess: typical hockey arena main broadcast booth (center ice, 14m behind near boards, 11m high)
+    # Initial guess: typical hockey arena main broadcast booth (allow wide bounds for corner/diagonal cams too!)
     x0 = [spec.length_m * 0.5, spec.width_m + 14.0, 11.0]
-    lb = [5.0, spec.width_m + 2.0, 3.5]
-    ub = [spec.length_m - 5.0, spec.width_m + 55.0, 35.0]
+    lb = [-35.0, spec.width_m + 1.5, 3.0]
+    ub = [spec.length_m + 35.0, spec.width_m + 65.0, 40.0]
 
     for r_pts, _ in view_corrs:
         # Point camera initially toward mean visible rink point
@@ -383,3 +383,243 @@ def solve_mixed_points_and_lines(
 
     med_err = round(float(np.median(per_point_errs)), 1) if per_point_errs else 0.0
     return H_i2r, H_r2i, med_err, per_point_errs
+
+
+def _extract_so3_step_from_inter_H(
+    M_t: np.ndarray,
+    focal_px: float,
+    img_w: int,
+    img_h: int,
+    static_px_thresh: float = 0.55,
+) -> tuple[np.ndarray, float, bool]:
+    """Decompose a frame-to-frame image homography M_{t->t+1} into pure 3D rotation dR in SO(3) + zoom ratio.
+
+    Includes a static-camera deadzone: if median image motion across the frame is < static_px_thresh,
+    returns (I, 1.0, True) so stationary cameras (like wide/birds-eye cams) have ZERO random-walk drift!
+    """
+    # Check median displacement across a 3x3 grid inside the lower/middle 70% of the frame (the ice!)
+    xs = [img_w * 0.2, img_w * 0.5, img_w * 0.8]
+    ys = [img_h * 0.3, img_h * 0.55, img_h * 0.8]
+    grid = np.array([[x, y, 1.0] for x in xs for y in ys], dtype=np.float64)
+    moved = grid @ M_t.T
+    moved_xy = moved[:, :2] / np.where(np.abs(moved[:, 2:3]) < 1e-9, 1e-9, moved[:, 2:3])
+    shifts = np.linalg.norm(moved_xy - grid[:, :2], axis=1)
+    med_shift = float(np.median(shifts))
+
+    # Estimate zoom ratio from centered homography: M_c = diag(f1,f1,1) @ dR @ diag(1/f0,1/f0,1)
+    cx, cy = img_w * 0.5, img_h * 0.5
+    T_to_c = np.array([[1.0, 0.0, -cx], [0.0, 1.0, -cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    T_from_c = np.array([[1.0, 0.0, cx], [0.0, 1.0, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    M_c = T_to_c @ M_t @ T_from_c
+    if abs(M_c[2, 2]) > 1e-9:
+        M_c = M_c / M_c[2, 2]
+
+    # Top-left 2x2 determinant gives approximate area zoom factor s^2
+    det2 = float(M_c[0, 0] * M_c[1, 1] - M_c[0, 1] * M_c[1, 0])
+    zoom_ratio = math.sqrt(max(0.85, min(1.18, det2))) if det2 > 0 else 1.0
+
+    # Static camera deadzone: eliminate random-walk drift completely when camera isn't moving!
+    if med_shift < static_px_thresh and abs(zoom_ratio - 1.0) < 0.0025:
+        return np.eye(3, dtype=np.float64), 1.0, True
+
+    f0 = max(300.0, focal_px)
+    f1 = max(300.0, f0 * zoom_ratio)
+    K0_inv = np.array([[1.0 / f0, 0.0, -cx / f0], [0.0, 1.0 / f0, -cy / f0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    K1_inv = np.array([[1.0 / f1, 0.0, -cx / f1], [0.0, 1.0 / f1, -cy / f1], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    # Kabsch 3D unit-ray alignment (NEVER multiplies noisy M[2,0] by f!):
+    # Back-project a 5x5 grid of image points p_i and M_t(p_i) to 3D unit camera rays u_i, v_i,
+    # then solve exact optimal 3D rotation dR in SO(3) minimizing sum ||dR u_i - v_i||^2!
+    gxs = np.linspace(img_w * 0.15, img_w * 0.85, 5)
+    gys = np.linspace(img_h * 0.20, img_h * 0.85, 5)
+    pts0 = np.array([[x, y, 1.0] for x in gxs for y in gys], dtype=np.float64)
+    pts1_h = pts0 @ M_t.T
+    pts1 = pts1_h / np.where(np.abs(pts1_h[:, 2:3]) < 1e-9, 1e-9, pts1_h[:, 2:3])
+
+    u = (K0_inv @ pts0.T).T
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    v = (K1_inv @ pts1.T).T
+    v /= np.linalg.norm(v, axis=1, keepdims=True)
+
+    H_cov = v.T @ u
+    U, _, Vt = np.linalg.svd(H_cov)
+    dR = U @ Vt
+    if np.linalg.det(dR) < 0:
+        U[:, -1] *= -1.0
+        dR = U @ Vt
+
+    # Sanity-clamp absurd single-frame rotation (> 12 deg/frame)
+    trace_val = max(-1.0, min(1.0, (float(np.trace(dR)) - 1.0) * 0.5))
+    angle = math.acos(trace_val)
+    if angle > math.radians(12.0):
+        return np.eye(3, dtype=np.float64), 1.0, True
+
+    # Clamp single-frame zoom change to realistic broadcast zoom speed (<= 2.5%/frame)
+    zoom_ratio = max(0.975, min(1.025, zoom_ratio))
+    return dR, zoom_ratio, False
+
+
+def _rotation_to_homography(
+    camera_pos: np.ndarray,
+    R: np.ndarray,
+    focal_px: float,
+    img_w: int,
+    img_h: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build exact planar z=0 homographies (H_r2i, H_i2r) from 3D tripod pos, rotation R, and focal length."""
+    cx, cy = img_w * 0.5, img_h * 0.5
+    K = np.array([[focal_px, 0.0, cx], [0.0, focal_px, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    t = -R @ camera_pos
+    H_r2i = K @ np.column_stack([R[:, 0], R[:, 1], t])
+    H_r2i = H_r2i / (H_r2i[2, 2] if abs(H_r2i[2, 2]) > 1e-12 else 1.0)
+    H_i2r = np.linalg.inv(H_r2i)
+    H_i2r = H_i2r / (H_i2r[2, 2] if abs(H_i2r[2, 2]) > 1e-12 else 1.0)
+    return H_r2i, H_i2r
+
+
+def solve_shot_ptz_trajectory(
+    shot_start: int,
+    shot_end: int,
+    anchor_frames: list[int],
+    anchor_H_r2i: list[np.ndarray],
+    inter_M: dict[int, np.ndarray],
+    img_w: int,
+    img_h: int,
+    fps: float,
+    spec: RinkSpec = IIHF_RINK,
+) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], TripodCameraModel] | None:
+    """Solve a physically exact 3D fixed-tripod camera trajectory (pan, tilt, roll, zoom) across a shot!
+
+    1. Jointly fits ONE shared 3D tripod position C = (X_c, Y_c, Z_c) across all anchors in the shot —
+       so multiple manual anchors reinforce each other instead of fighting/skewing against each other!
+    2. Converts inter-frame static-ad motion M_{t->t+1} into pure SO(3) 3D rotation steps dR_t + zoom
+       (with a static-camera deadzone => 0.00 px drift on stationary cameras!).
+    3. Between consecutive anchors [a, b], integrates dR_t forward and smoothly distributes the small
+       endpoint rotation error via Rodrigues axis-angle SLERP (and linear log-focal interpolation).
+    4. Returns exact (H_i2r, H_r2i) for every frame in [shot_start .. shot_end].
+    """
+    if not anchor_frames:
+        return None
+
+    # Subsample up to 24 evenly spaced anchors for fast 3D tripod estimation if shot has hundreds of auto-kps
+    if len(anchor_frames) > 24:
+        pick = np.linspace(0, len(anchor_frames) - 1, 24, dtype=int)
+        sub_H = [anchor_H_r2i[i] for i in pick]
+    else:
+        sub_H = anchor_H_r2i
+
+    try:
+        tripod, sub_poses, _ = estimate_3d_tripod_from_homographies(sub_H, img_w, img_h, spec=spec)
+    except Exception:
+        return None
+
+    C = np.array(tripod.position_m, dtype=np.float64)
+
+    # Recover exact (R_k, f_k) on the shared tripod C for every anchor
+    anchor_R: dict[int, np.ndarray] = {}
+    anchor_f: dict[int, float] = {}
+    if len(anchor_frames) <= 24 and len(sub_poses) == len(anchor_frames):
+        for f_idx, pose in zip(anchor_frames, sub_poses):
+            anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
+            anchor_f[f_idx] = pose.focal_px
+    else:
+        # Fit each anchor onto the fixed tripod C (or only keep evenly spaced anchors for speed)
+        step = max(1, len(anchor_frames) // 30)
+        for idx in range(0, len(anchor_frames), step):
+            f_idx = anchor_frames[idx]
+            pose = fit_ptz_to_homography(tripod, anchor_H_r2i[idx], spec=spec)
+            if pose is not None:
+                anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
+                anchor_f[f_idx] = pose.focal_px
+        # Always include first and last anchor
+        for idx in (0, len(anchor_frames) - 1):
+            f_idx = anchor_frames[idx]
+            if f_idx not in anchor_R:
+                pose = fit_ptz_to_homography(tripod, anchor_H_r2i[idx], spec=spec)
+                if pose is not None:
+                    anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
+                    anchor_f[f_idx] = pose.focal_px
+
+    sorted_anc = sorted(anchor_R.keys())
+    if not sorted_anc:
+        return None
+
+    frame_R: dict[int, np.ndarray] = {}
+    frame_f: dict[int, float] = {}
+
+    # 1. Propagate BACKWARD before the first anchor using pure SO(3) steps
+    first_a = sorted_anc[0]
+    frame_R[first_a] = anchor_R[first_a]
+    frame_f[first_a] = anchor_f[first_a]
+    cur_R = anchor_R[first_a]
+    cur_f = anchor_f[first_a]
+    for f in range(first_a - 1, shot_start - 1, -1):
+        M = inter_M.get(f)
+        if M is None:
+            break
+        dR, zr, _ = _extract_so3_step_from_inter_H(M, cur_f, img_w, img_h)
+        cur_R = dR.T @ cur_R
+        cur_f = max(img_w * 0.32, min(img_w * 4.5, cur_f / zr))
+        frame_R[f] = cur_R
+        frame_f[f] = cur_f
+
+    # 2. Between each consecutive pair of anchors [a, b]: integrate SO(3) + SLERP-distribute residual!
+    for k in range(len(sorted_anc) - 1):
+        fa, fb = sorted_anc[k], sorted_anc[k + 1]
+        Ra, Rb = anchor_R[fa], anchor_R[fb]
+        fa_f, fb_f = anchor_f[fa], anchor_f[fb]
+
+        # Integrate forward from fa to fb
+        pred_R: dict[int, np.ndarray] = {fa: Ra}
+        pred_logf: dict[int, float] = {fa: math.log(fa_f)}
+        cur_R = Ra
+        cur_f = fa_f
+        for f in range(fa + 1, fb + 1):
+            M = inter_M.get(f - 1)
+            if M is not None:
+                dR, zr, _ = _extract_so3_step_from_inter_H(M, cur_f, img_w, img_h)
+                cur_R = dR @ cur_R
+                cur_f = max(img_w * 0.32, min(img_w * 4.5, cur_f * zr))
+            pred_R[f] = cur_R
+            pred_logf[f] = math.log(cur_f)
+
+        # Residual rotation at fb: R_err @ pred_R[fb] = Rb => R_err = Rb @ pred_R[fb].T
+        R_err = Rb @ pred_R[fb].T
+        rvec_err, _ = cv2.Rodrigues(R_err)
+        rvec_err = rvec_err.ravel()
+        logf_err = math.log(fb_f) - pred_logf[fb]
+
+        span = max(1, fb - fa)
+        for f in range(fa, fb + 1):
+            alpha = (f - fa) / span
+            R_corr, _ = cv2.Rodrigues(rvec_err * alpha)
+            frame_R[f] = R_corr @ pred_R[f]
+            frame_f[f] = math.exp(pred_logf[f] + logf_err * alpha)
+
+    # 3. Propagate FORWARD after the last anchor using pure SO(3) steps
+    last_a = sorted_anc[-1]
+    frame_R[last_a] = anchor_R[last_a]
+    frame_f[last_a] = anchor_f[last_a]
+    cur_R = anchor_R[last_a]
+    cur_f = anchor_f[last_a]
+    for f in range(last_a + 1, shot_end + 1):
+        M = inter_M.get(f - 1)
+        if M is None:
+            break
+        dR, zr, _ = _extract_so3_step_from_inter_H(M, cur_f, img_w, img_h)
+        cur_R = dR @ cur_R
+        cur_f = max(img_w * 0.32, min(img_w * 4.5, cur_f * zr))
+        frame_R[f] = cur_R
+        frame_f[f] = cur_f
+
+    # 4. Reconstruct exact homographies from the smooth 3D PTZ trajectory
+    out_H: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for f in sorted(frame_R.keys()):
+        try:
+            H_r2i, H_i2r = _rotation_to_homography(C, frame_R[f], frame_f[f], img_w, img_h)
+            out_H[f] = (H_i2r, H_r2i)
+        except np.linalg.LinAlgError:
+            continue
+
+    return out_H, tripod
+

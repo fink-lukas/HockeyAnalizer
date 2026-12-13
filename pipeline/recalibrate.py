@@ -23,6 +23,7 @@ from pipeline.rink_template import IIHF_RINK, is_inside_rink, rink_zone
 from pipeline.tracking import (
     TrackDetection,
     classify_teams_whole_clip,
+    interpolate_player_gaps,
     smooth_player_trajectories,
 )
 
@@ -189,7 +190,7 @@ def build_tracks_payload_from_cache(
 
     teams_meta = classify_teams_whole_clip(all_detections, raw_jersey_samples, spec=IIHF_RINK)
 
-    # Evaluate physics health BEFORE heavy trajectory smoothing so raw homography anomalies are caught!
+    # Evaluate physics health BEFORE trajectory smoothing so raw homography anomalies are caught!
     health_list, health_summary = evaluate_calibration_health(
         smoothed_homographies,
         all_detections,
@@ -197,6 +198,9 @@ def build_tracks_payload_from_cache(
         manual_anchor_frames=manual_frames,
         spec=IIHF_RINK,
     )
+
+    # Bridge brief occlusion gaps (< 0.55s) & drop 1-3 frame ghost false positives so players stop popping in/out
+    all_detections = interpolate_player_gaps(all_detections, fps=fps)
 
     smooth_player_trajectories(
         all_detections,
