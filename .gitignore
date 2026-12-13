@@ -1,0 +1,20 @@
+# Python / venv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / Viewer
+viewer/node_modules/
+viewer/dist/
+
+# Large binaries, models, videos, outputs
+models/
+data/
+*.pt
+*.onnx
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm

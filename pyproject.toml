@@ -1,0 +1,28 @@
+[project]
+name = "hockey-analyzer"
+version = "0.1.0"
+description = "Offline computer-vision player & puck tracking with 2D IIHF tactical rink projection and coach telestration."
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
+    "ultralytics>=8.3.0",
+    "opencv-python-headless>=4.10.0",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "scikit-learn>=1.5.0",
+    "huggingface-hub>=0.25.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.12",
+    "lap>=0.5.12",
+]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu124" }]
+torchvision = [{ index = "pytorch-cu124" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
