@@ -17,6 +17,7 @@ directly against the Arena Visual Memory via player-masked RootSIFT + USAC_MAGSA
 from __future__ import annotations
 
 import json
+import math
 import pickle
 import re
 from dataclasses import dataclass
@@ -144,6 +145,23 @@ def safe_arena_id(name: str) -> str:
     return slug or "arena"
 
 
+def load_arena_tripod(
+    arena_id: str, arenas_dir: Path = ARENAS_DIR
+) -> tuple[float, float, float] | None:
+    """Return the solved 3D camera booth tripod position (x_m, y_m, z_m) from meta.json if present."""
+    meta_path = arenas_dir / safe_arena_id(arena_id) / "meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        t = meta.get("tripod_3d")
+        if t and all(k in t for k in ("x_m", "y_m", "z_m")):
+            return (float(t["x_m"]), float(t["y_m"]), float(t["z_m"]))
+    except Exception:
+        return None
+    return None
+
+
 def list_arenas(arenas_dir: Path = ARENAS_DIR) -> list[dict[str, Any]]:
     arenas_dir.mkdir(parents=True, exist_ok=True)
     out = []
@@ -241,15 +259,33 @@ def localize_frame_against_arena(
     bf = cv2.BFMatcher(cv2.NORM_L2)
     reproj_thresh = reproj_thresh_px_1080 * max(img_w / 1920.0, 0.5)
 
+    def _has_2d_spread(pts_px: np.ndarray) -> bool:
+        if len(pts_px) < 4:
+            return False
+        span_x = float(pts_px[:, 0].max() - pts_px[:, 0].min()) / max(img_w, 1)
+        span_y = float(pts_px[:, 1].max() - pts_px[:, 1].min()) / max(img_h, 1)
+        if span_x < 0.16 or span_y < 0.08:
+            return False
+        q_norm = np.column_stack([pts_px[:, 0] / max(img_w, 1), pts_px[:, 1] / max(img_h, 1)])
+        q_centered = q_norm - q_norm.mean(axis=0, keepdims=True)
+        sv = np.linalg.svd(q_centered, compute_uv=False)
+        minor_std = float(sv[1]) / math.sqrt(len(pts_px)) if len(sv) >= 2 else 0.0
+        return minor_std >= 0.020
+
     best_fh: FrameHomography | None = None
     best_score = -1.0
+    pooled_q: list[np.ndarray] = []
+    pooled_r: list[np.ndarray] = []
+    total_good_kps = 0
+    per_view_min = max(14, min_inliers - 8)
 
     for view in views:
-        if len(view.descriptors) < min_inliers:
+        if len(view.descriptors) < per_view_min:
             continue
         knn = bf.knnMatch(q_desc, view.descriptors, k=2)
         good_q = []
         good_r = []
+        good_rk = []
         for pair in knn:
             if len(pair) < 2:
                 continue
@@ -257,12 +293,14 @@ def localize_frame_against_arena(
             if m.distance < ratio_thresh * n.distance:
                 good_q.append(q_xy[m.queryIdx])
                 good_r.append(view.kp_xy_full[m.trainIdx])
+                good_rk.append(view.kp_rink_xy[m.trainIdx])
 
-        if len(good_q) < min_inliers:
+        if len(good_q) < per_view_min:
             continue
 
         pts_q = np.array(good_q, dtype=np.float64)
         pts_r = np.array(good_r, dtype=np.float64)
+        pts_rk = np.array(good_rk, dtype=np.float64)
 
         # Solve fixed-tripod image-to-image homography: ref_view px -> query frame px
         H_ref2q, mask = cv2.findHomography(
@@ -273,7 +311,26 @@ def localize_frame_against_arena(
 
         inl = mask.ravel().astype(bool)
         n_inl = int(inl.sum())
+        if n_inl < per_view_min:
+            continue
+
+        # Collect per-view geometric inliers for multi-view pooling (cap to 75 per view so redundant
+        # views on one side of the rink don't drown out a single view covering the other side!)
+        q_inl_v = pts_q[inl]
+        rk_inl_v = pts_rk[inl]
+        if len(q_inl_v) > 75:
+            pick = np.linspace(0, len(q_inl_v) - 1, 75, dtype=int)
+            q_inl_v = q_inl_v[pick]
+            rk_inl_v = rk_inl_v[pick]
+        pooled_q.append(q_inl_v)
+        pooled_r.append(rk_inl_v)
+        total_good_kps += len(good_q)
+
         if n_inl < min_inliers:
+            continue
+
+        # Reject degenerate 1D collinear board-ad strips (which fit ads to ~1px while twisting the ice plane!)
+        if not _has_2d_spread(pts_q[inl]):
             continue
 
         # Refine least-squares on inliers for sub-pixel accuracy
@@ -314,6 +371,48 @@ def localize_frame_against_arena(
                 interpolated=False,
                 raw_keypoints=None,
             )
+
+    # Multi-view pooled solve: when >= 2 arena views overlap this frame (e.g. Center Ice + Right Zone),
+    # solve ONE joint homography across all pooled static-arena matches so we INTERPOLATE across the
+    # full width of the frame instead of extrapolating blind from a single side!
+    if len(pooled_q) >= 2:
+        all_q = np.vstack(pooled_q)
+        all_r = np.vstack(pooled_r)
+        H_rk2q, p_mask = cv2.findHomography(
+            all_r, all_q, method=cv2.USAC_MAGSAC, ransacReprojThreshold=reproj_thresh, maxIters=3000
+        )
+        if H_rk2q is not None and p_mask is not None:
+            p_inl = p_mask.ravel().astype(bool)
+            n_pinl = int(p_inl.sum())
+            if n_pinl >= min_inliers and _has_2d_spread(all_q[p_inl]):
+                H_rk2q_ref, _ = cv2.findHomography(all_r[p_inl], all_q[p_inl], method=0)
+                if H_rk2q_ref is not None:
+                    H_rk2q = H_rk2q_ref
+                proj_p = project_points(H_rk2q, all_r[p_inl])
+                p_err = float(np.median(np.linalg.norm(proj_p - all_q[p_inl], axis=1)))
+                if p_err <= reproj_thresh * 1.1:
+                    try:
+                        H_q2rk = np.linalg.inv(H_rk2q)
+                        H_q2rk = H_q2rk / H_q2rk[2, 2]
+                        H_rk2q = H_rk2q / H_rk2q[2, 2]
+                    except np.linalg.LinAlgError:
+                        H_q2rk = None
+                    if H_q2rk is not None and check_homography_geometry(H_q2rk, img_w, img_h, spec):
+                        # Prefer pooled solution whenever it widens coverage or matches/beats best single view
+                        single_inl = best_fh.num_inliers if best_fh is not None else 0
+                        if best_fh is None or n_pinl >= int(single_inl * 0.85):
+                            return FrameHomography(
+                                frame_idx=frame_idx,
+                                valid=True,
+                                segment_id=-1,
+                                H_img_to_rink=H_q2rk,
+                                H_rink_to_img=H_rk2q,
+                                reproj_err_px=p_err,
+                                num_keypoints=total_good_kps,
+                                num_inliers=n_pinl,
+                                interpolated=False,
+                                raw_keypoints=None,
+                            )
 
     if best_fh is not None:
         return best_fh

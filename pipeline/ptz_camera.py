@@ -158,11 +158,11 @@ def estimate_3d_tripod_from_homographies(
         mean_r = r_pts.mean(axis=0)
         dx = mean_r[0] - x0[0]
         dy = x0[1] - mean_r[1]
-        pan0 = math.atan2(dx, max(1.0, dy))
+        pan0 = math.atan2(-dx, max(1.0, dy))
         tilt0 = math.atan2(x0[2], math.hypot(dx, dy))
         x0.extend([pan0, tilt0, 0.0, img_w * 1.05])
-        lb.extend([-1.35, 0.05, -0.22, img_w * 0.32])
-        ub.extend([1.35, 1.30, 0.22, img_w * 4.5])
+        lb.extend([-1.50, 0.03, -0.25, img_w * 0.30])
+        ub.extend([1.50, 1.35, 0.25, img_w * 4.5])
 
     def residuals(params: np.ndarray) -> np.ndarray:
         C = params[:3]
@@ -208,14 +208,13 @@ def estimate_3d_tripod_from_homographies(
     return model, poses, med_err
 
 
-def fit_ptz_to_homography(
+def fit_ptz_to_homography_with_err(
     tripod: TripodCameraModel,
     H_r2i_init: np.ndarray,
     spec: RinkSpec = IIHF_RINK,
-) -> PTZPose | None:
-    """Project any noisy 8-DOF homography onto the exact 4-DOF PTZ manifold of a known 3D tripod!
-
-    Eliminates impossible skew/stretch while preserving exact camera pan/tilt/zoom.
+) -> tuple[PTZPose, float] | None:
+    """Project any noisy 8-DOF homography onto the exact 4-DOF PTZ manifold of a known 3D tripod,
+    also returning the median pixel discrepancy against the input homography on visible ice.
     """
     gx = np.linspace(2.0, spec.length_m - 2.0, 14)
     gy = np.linspace(1.0, spec.width_m - 1.0, 8)
@@ -238,9 +237,9 @@ def fit_ptz_to_homography(
     mean_r = r_pts.mean(axis=0)
     dx = mean_r[0] - C[0]
     dy = C[1] - mean_r[1]
-    x0 = np.array([math.atan2(dx, max(1.0, dy)), math.atan2(C[2], math.hypot(dx, dy)), 0.0, tripod.img_w * 1.05])
-    lb = np.array([-1.35, 0.05, -0.22, tripod.img_w * 0.32])
-    ub = np.array([1.35, 1.30, 0.22, tripod.img_w * 4.5])
+    x0 = np.array([math.atan2(-dx, max(1.0, dy)), math.atan2(C[2], math.hypot(dx, dy)), 0.0, tripod.img_w * 1.05])
+    lb = np.array([-1.50, 0.03, -0.25, tripod.img_w * 0.30])
+    ub = np.array([1.50, 1.35, 0.25, tripod.img_w * 4.5])
 
     def res(p):
         H = homography_from_ptz(C, p[0], p[1], p[2], p[3], tripod.img_w, tripod.img_h)
@@ -253,7 +252,23 @@ def fit_ptz_to_homography(
     H_r2i = homography_from_ptz(C, pan, tilt, roll, f_px, tripod.img_w, tripod.img_h)
     H_i2r = np.linalg.inv(H_r2i)
     H_i2r = H_i2r / H_i2r[2, 2]
-    return PTZPose(float(pan), float(tilt), float(roll), float(f_px), H_r2i, H_i2r)
+    h_pred = np.hstack([r_pts, np.ones((len(r_pts), 1))]) @ H_r2i.T
+    pred = h_pred[:, :2] / np.where(np.abs(h_pred[:, 2:3]) < 1e-6, 1e-6, h_pred[:, 2:3])
+    med_err_px = float(np.median(np.linalg.norm(pred - img_pts, axis=1)))
+    return PTZPose(float(pan), float(tilt), float(roll), float(f_px), H_r2i, H_i2r), med_err_px
+
+
+def fit_ptz_to_homography(
+    tripod: TripodCameraModel,
+    H_r2i_init: np.ndarray,
+    spec: RinkSpec = IIHF_RINK,
+) -> PTZPose | None:
+    """Project any noisy 8-DOF homography onto the exact 4-DOF PTZ manifold of a known 3D tripod!
+
+    Eliminates impossible skew/stretch while preserving exact camera pan/tilt/zoom.
+    """
+    out = fit_ptz_to_homography_with_err(tripod, H_r2i_init, spec=spec)
+    return out[0] if out is not None else None
 
 
 def solve_mixed_points_and_lines(
@@ -487,11 +502,14 @@ def solve_shot_ptz_trajectory(
     img_h: int,
     fps: float,
     spec: RinkSpec = IIHF_RINK,
+    known_tripod_pos: tuple[float, float, float] | None = None,
+    max_tripod_err_px: float | None = None,
+    anchor_weights: list[float] | None = None,
 ) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], TripodCameraModel] | None:
     """Solve a physically exact 3D fixed-tripod camera trajectory (pan, tilt, roll, zoom) across a shot!
 
-    1. Jointly fits ONE shared 3D tripod position C = (X_c, Y_c, Z_c) across all anchors in the shot —
-       so multiple manual anchors reinforce each other instead of fighting/skewing against each other!
+    1. Uses known_tripod_pos (e.g. from Arena Profile, instant <0.3s) OR jointly fits ONE shared 3D
+       tripod position C = (X_c, Y_c, Z_c) across all anchors in the shot.
     2. Converts inter-frame static-ad motion M_{t->t+1} into pure SO(3) 3D rotation steps dR_t + zoom
        (with a static-camera deadzone => 0.00 px drift on stationary cameras!).
     3. Between consecutive anchors [a, b], integrates dR_t forward and smoothly distributes the small
@@ -501,44 +519,98 @@ def solve_shot_ptz_trajectory(
     if not anchor_frames:
         return None
 
-    # Subsample up to 24 evenly spaced anchors for fast 3D tripod estimation if shot has hundreds of auto-kps
-    if len(anchor_frames) > 24:
-        pick = np.linspace(0, len(anchor_frames) - 1, 24, dtype=int)
-        sub_H = [anchor_H_r2i[i] for i in pick]
+    sub_poses: list[PTZPose] = []
+    if known_tripod_pos is not None:
+        tripod = TripodCameraModel(position_m=known_tripod_pos, img_w=img_w, img_h=img_h)
     else:
-        sub_H = anchor_H_r2i
-
-    try:
-        tripod, sub_poses, _ = estimate_3d_tripod_from_homographies(sub_H, img_w, img_h, spec=spec)
-    except Exception:
-        return None
+        # Subsample up to 24 evenly spaced anchors for fast 3D tripod estimation if shot has many anchors
+        if len(anchor_frames) > 24:
+            pick = np.linspace(0, len(anchor_frames) - 1, 24, dtype=int)
+            sub_H = [anchor_H_r2i[i] for i in pick]
+        else:
+            sub_H = anchor_H_r2i
+        try:
+            tripod, sub_poses, _ = estimate_3d_tripod_from_homographies(sub_H, img_w, img_h, spec=spec)
+        except Exception:
+            return None
 
     C = np.array(tripod.position_m, dtype=np.float64)
 
-    # Recover exact (R_k, f_k) on the shared tripod C for every anchor
+    # Recover exact (R_k, f_k) on the shared tripod C for every selected anchor
     anchor_R: dict[int, np.ndarray] = {}
     anchor_f: dict[int, float] = {}
-    if len(anchor_frames) <= 24 and len(sub_poses) == len(anchor_frames):
+    if known_tripod_pos is None and len(anchor_frames) <= 24 and len(sub_poses) == len(anchor_frames):
         for f_idx, pose in zip(anchor_frames, sub_poses):
             anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
             anchor_f[f_idx] = pose.focal_px
     else:
-        # Fit each anchor onto the fixed tripod C (or only keep evenly spaced anchors for speed)
-        step = max(1, len(anchor_frames) // 30)
-        for idx in range(0, len(anchor_frames), step):
+        # Pick up to ~28 well-distributed, highest-confidence anchors (always keeping endpoints + gap edges)
+        n_anc = len(anchor_frames)
+        if n_anc <= 28:
+            selected_idxs = list(range(n_anc))
+        else:
+            weights = anchor_weights if (anchor_weights and len(anchor_weights) == n_anc) else [1.0] * n_anc
+            chosen: set[int] = {0, n_anc - 1}
+            # Preserve edges of any large temporal gap (> ~0.6s)
+            gap_thresh = max(12, int(round(fps * 0.6)))
+            for i in range(n_anc - 1):
+                if anchor_frames[i + 1] - anchor_frames[i] >= gap_thresh:
+                    chosen.add(i)
+                    chosen.add(i + 1)
+            # Pick highest-weight anchor in each of 24 evenly spaced buckets
+            buckets = np.array_split(np.arange(n_anc), 24)
+            for b in buckets:
+                if len(b) > 0:
+                    best_i = int(max(b, key=lambda idx: weights[int(idx)]))
+                    chosen.add(best_i)
+            selected_idxs = sorted(chosen)
+
+        fitted: list[tuple[int, PTZPose, float]] = []
+        for idx in selected_idxs:
             f_idx = anchor_frames[idx]
-            pose = fit_ptz_to_homography(tripod, anchor_H_r2i[idx], spec=spec)
-            if pose is not None:
-                anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
-                anchor_f[f_idx] = pose.focal_px
-        # Always include first and last anchor
-        for idx in (0, len(anchor_frames) - 1):
-            f_idx = anchor_frames[idx]
-            if f_idx not in anchor_R:
-                pose = fit_ptz_to_homography(tripod, anchor_H_r2i[idx], spec=spec)
-                if pose is not None:
-                    anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
-                    anchor_f[f_idx] = pose.focal_px
+            fit = fit_ptz_to_homography_with_err(tripod, anchor_H_r2i[idx], spec=spec)
+            if fit is not None:
+                fitted.append((f_idx, fit[0], fit[1]))
+
+        if not fitted:
+            return None
+
+        # Reject physically impossible skewed/collinear 8-DOF matches (when cleaner anchors exist!)
+        # Uses an adaptive gate (2.2x shot median, floor 8px) to strip out breathing/zoom-spike frames!
+        if max_tripod_err_px is not None:
+            errs_only = [item[2] for item in fitted]
+            med_terr = float(np.median(errs_only))
+            eff_max = min(max_tripod_err_px, max(8.5, med_terr * 2.2))
+            clean = [item for item in fitted if item[2] <= eff_max]
+            if len(clean) >= 2:
+                fitted = clean
+            else:
+                clean_loose = [item for item in fitted if item[2] <= max_tripod_err_px]
+                if len(clean_loose) >= 2:
+                    fitted = clean_loose
+                elif clean_loose:
+                    fitted = sorted(fitted, key=lambda item: item[2])[: max(1, min(3, len(fitted)))]
+
+        # Suppress single-anchor focal-length glitches (>8% sudden jump up & back down in <1s)
+        if len(fitted) >= 5:
+            f_vals = np.array([item[1].focal_px for item in fitted], dtype=np.float64)
+            f_med = np.array(
+                [float(np.median(f_vals[max(0, i - 2) : min(len(f_vals), i + 3)])) for i in range(len(f_vals))],
+                dtype=np.float64,
+            )
+            cleaned_f: list[tuple[int, PTZPose, float]] = []
+            for i, (f_idx, pose, terr) in enumerate(fitted):
+                rel_dev = abs(pose.focal_px - f_med[i]) / max(f_med[i], 1.0)
+                if rel_dev > 0.08 and terr > 4.0:
+                    # Drop focal-breathing outlier (optical flow + SLERP bridges smoothly!)
+                    continue
+                cleaned_f.append((f_idx, pose, terr))
+            if len(cleaned_f) >= 2:
+                fitted = cleaned_f
+
+        for f_idx, pose, _ in fitted:
+            anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
+            anchor_f[f_idx] = pose.focal_px
 
     sorted_anc = sorted(anchor_R.keys())
     if not sorted_anc:

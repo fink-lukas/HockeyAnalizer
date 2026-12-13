@@ -102,12 +102,18 @@ def build_tracks_payload_from_cache(
     img_h: int = cache["height"]
     actual_frames: int = cache["actual_frames"]
     # Prefer Arena Visual Memory homographies when present (0.5px RootSIFT static-ad lock!)
+    using_arena = arena_homographies is not None or cache.get("arena_homographies") is not None
     base_homographies: list[FrameHomography] = (
         arena_homographies
         if arena_homographies is not None
         else cache.get("arena_homographies") or cache["raw_homographies"]
     )
     active_arena_id = arena_id if arena_id is not None else cache.get("arena_id")
+    arena_tripod_pos = None
+    if using_arena and active_arena_id:
+        from pipeline.arena_memory import load_arena_tripod
+
+        arena_tripod_pos = load_arena_tripod(active_arena_id)
     inter_M: dict[int, np.ndarray] = cache["inter_M"]
     scene_cuts: set[int] = cache["scene_cuts"]
     raw_dets_by_frame: dict[int, list[dict[str, Any]]] = cache["raw_dets_by_frame"]
@@ -145,6 +151,8 @@ def build_tracks_payload_from_cache(
         fps=fps,
         spec=IIHF_RINK,
         manual_anchors=anchors,
+        is_arena_source=using_arena,
+        arena_tripod_pos=arena_tripod_pos,
     )
     stab_jitter_cm = _measure_homography_jitter_cm(smoothed_homographies, img_w, img_h)
 

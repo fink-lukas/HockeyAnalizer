@@ -394,6 +394,8 @@ def stabilize_homographies_globally(
     fps: float,
     spec: RinkSpec = IIHF_RINK,
     manual_anchors: list[ManualAnchor] | None = None,
+    is_arena_source: bool = False,
+    arena_tripod_pos: tuple[float, float, float] | None = None,
 ) -> list[FrameHomography]:
     """Globally stabilize homographies per continuous shot via reference-frame factorization.
 
@@ -478,17 +480,60 @@ def stabilize_homographies_globally(
                 continue
 
         # For manually anchored shots: use true 3D Fixed-Tripod PTZ Rotation Solver (SO(3) pan/tilt/zoom + static lock)!
-        # This fits ONE shared 3D camera booth C=(X,Y,Z) across all anchors (eliminating inter-anchor skew/fighting!)
-        # and locks stationary cameras to 0.00 px drift.
+        # If the shot ALSO has Arena Visual Memory matches, MERGE the user's manual anchor(s) with the clean
+        # Arena anchors (manual anchors override Arena matches within +-15 frames!) instead of discarding
+        # the whole Arena lock when the user fixes 1 single frame!
         if shot_manuals:
-            anc_frames = shot_manuals
-            anc_H_r2i = [manual_by_frame[f].H_rink_to_img for f in anc_frames if manual_by_frame[f].H_rink_to_img is not None]
-            ptz_res = solve_shot_ptz_trajectory(
-                s0, s1, anc_frames, anc_H_r2i, inter_M, img_w, img_h, fps=fps, spec=spec
-            )
+            manual_set = set(shot_manuals)
+            if is_arena_source:
+                kp_valid = [
+                    f
+                    for f in range(s0, s1 + 1)
+                    if raw_homographies[f].valid
+                    and raw_homographies[f].H_rink_to_img is not None
+                    and all(abs(f - mf) > 15 for mf in shot_manuals)
+                ]
+                strong = [
+                    f
+                    for f in kp_valid
+                    if raw_homographies[f].num_inliers >= 42 and raw_homographies[f].reproj_err_px <= 2.2
+                ]
+                arena_pick = strong if len(strong) >= 2 else kp_valid
+                merged_map: dict[int, tuple[np.ndarray, float]] = {}
+                for f in arena_pick:
+                    H_r2i = raw_homographies[f].H_rink_to_img
+                    if H_r2i is not None:
+                        w = float(raw_homographies[f].num_inliers) / (1.0 + max(0.0, raw_homographies[f].reproj_err_px))
+                        merged_map[f] = (H_r2i, w)
+                for f in shot_manuals:
+                    H_r2i = manual_by_frame[f].H_rink_to_img
+                    if H_r2i is not None:
+                        merged_map[f] = (H_r2i, 1e6)  # Manual anchors always win bucket selection
+                anc_frames = sorted(merged_map.keys())
+                anc_H_r2i = [merged_map[f][0] for f in anc_frames]
+                anc_w = [merged_map[f][1] for f in anc_frames]
+                ptz_res = solve_shot_ptz_trajectory(
+                    s0,
+                    s1,
+                    anc_frames,
+                    anc_H_r2i,
+                    inter_M,
+                    img_w,
+                    img_h,
+                    fps=fps,
+                    spec=spec,
+                    known_tripod_pos=arena_tripod_pos,
+                    max_tripod_err_px=26.0,
+                    anchor_weights=anc_w,
+                )
+            else:
+                anc_frames = [f for f in shot_manuals if manual_by_frame[f].H_rink_to_img is not None]
+                anc_H_r2i = [manual_by_frame[f].H_rink_to_img for f in anc_frames if manual_by_frame[f].H_rink_to_img is not None]
+                ptz_res = solve_shot_ptz_trajectory(
+                    s0, s1, anc_frames, anc_H_r2i, inter_M, img_w, img_h, fps=fps, spec=spec
+                )
             if ptz_res is not None:
                 out_H, _ = ptz_res
-                manual_set = set(shot_manuals)
                 placed_any = False
                 for f, (H_i2r, H_r2i) in out_H.items():
                     orig = manual_by_frame[f] if f in manual_by_frame else raw_homographies[f]
@@ -515,8 +560,63 @@ def stabilize_homographies_globally(
             for f in range(s0, s1 + 1)
             if raw_homographies[f].valid and raw_homographies[f].H_img_to_rink is not None
         ]
-        if len(kp_valid) < 3:
+        if len(kp_valid) < 3 and not (is_arena_source and len(kp_valid) >= 2):
             continue
+
+        # For Arena Visual Memory shots: use the true 3D Fixed-Tripod SO(3) PTZ Rotation Solver!
+        # Using the arena's known 3D tripod C=(X,Y,Z) projects noisy/partial-overlap 8-DOF matches
+        # onto the exact 4-DOF PTZ manifold, rejects collinear board-ad degeneracies (>26px tripod err),
+        # and bridges unsaved zones (like center ice!) via smooth SO(3) rotation + Rodrigues SLERP!
+        if is_arena_source and len(kp_valid) >= 2:
+            strong = [
+                f
+                for f in kp_valid
+                if raw_homographies[f].num_inliers >= 42 and raw_homographies[f].reproj_err_px <= 2.2
+            ]
+            use_anc = strong if len(strong) >= 2 else kp_valid
+            anc_H_r2i = [raw_homographies[f].H_rink_to_img for f in use_anc if raw_homographies[f].H_rink_to_img is not None]
+            anc_f = [f for f in use_anc if raw_homographies[f].H_rink_to_img is not None]
+            anc_w = [
+                float(raw_homographies[f].num_inliers) / (1.0 + max(0.0, raw_homographies[f].reproj_err_px))
+                for f in anc_f
+            ]
+            if len(anc_f) >= 2:
+                ptz_res = solve_shot_ptz_trajectory(
+                    s0,
+                    s1,
+                    anc_f,
+                    anc_H_r2i,
+                    inter_M,
+                    img_w,
+                    img_h,
+                    fps=fps,
+                    spec=spec,
+                    known_tripod_pos=arena_tripod_pos,
+                    max_tripod_err_px=26.0,
+                    anchor_weights=anc_w,
+                )
+                if ptz_res is not None:
+                    out_H, _ = ptz_res
+                    anc_set = set(anc_f)
+                    placed_any = False
+                    for f, (H_i2r, H_r2i) in out_H.items():
+                        orig = raw_homographies[f]
+                        result[f] = FrameHomography(
+                            frame_idx=f,
+                            valid=True,
+                            segment_id=seg_counter,
+                            H_img_to_rink=H_i2r,
+                            H_rink_to_img=H_r2i,
+                            reproj_err_px=orig.reproj_err_px if f in anc_set else -1.0,
+                            num_keypoints=orig.num_keypoints,
+                            num_inliers=orig.num_inliers,
+                            interpolated=(f not in anc_set),
+                            raw_keypoints=orig.raw_keypoints,
+                        )
+                        placed_any = True
+                    if placed_any:
+                        seg_counter += 1
+                    continue
 
         # Pick reference frame r = best auto-keypoint frame near middle
         mid_f = kp_valid[len(kp_valid) // 2]
