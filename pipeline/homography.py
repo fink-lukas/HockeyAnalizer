@@ -73,14 +73,16 @@ def check_homography_geometry(
     det = dx[0] * dy[1] - dx[1] * dy[0]
     if det <= 0.0 or dx[0] <= 0.0 or dy[1] <= 0.0:
         return False
-    if abs(dx[1]) > 0.85 * dx[0] or abs(dy[0]) > 1.35 * dy[1]:
+    # Allow realistic oblique end-zone camera pans (boards tilt sharply at corners),
+    # while still rejecting 90-deg / 180-deg flipped fits.
+    if abs(dx[1]) > 1.35 * dx[0] or abs(dy[0]) > 2.8 * dy[1]:
         return False
     norm_dx = float(np.linalg.norm(dx))
     norm_dy = float(np.linalg.norm(dy))
     if norm_dx < 1e-6 or norm_dy < 1e-6:
         return False
     cos_angle = abs(float(np.dot(dx, dy)) / (norm_dx * norm_dy))
-    if cos_angle > 0.72:
+    if cos_angle > 0.88:
         return False
 
     if not (-12.0 <= p0[0, 0] <= spec.length_m + 12.0 and -12.0 <= p0[0, 1] <= spec.width_m + 12.0):
@@ -491,18 +493,26 @@ def stabilize_homographies_globally(
         obs_anchors_arr = np.stack(obs_anchors, axis=0)  # (K, 4, 2)
         obs_weights_arr = np.array(obs_weights, dtype=np.float64)
 
-        # Robust MAD outlier rejection across all reference-frame observations!
-        # Any single mis-calibrated frame jumps far away from the shot consensus and gets discarded.
-        med_anchors = np.median(obs_anchors_arr, axis=0)  # (4, 2)
-        deviations = np.max(np.linalg.norm(obs_anchors_arr - med_anchors[None, :, :], axis=2), axis=1)
-        mad = float(np.median(deviations))
-        keep_thresh = max(1.8, 3.5 * mad)
-        inlier_obs = deviations <= keep_thresh
-        if int(inlier_obs.sum()) < 3:
-            # Fallback: keep the best 60% closest to median
-            order = np.argsort(deviations)
-            inlier_obs = np.zeros(len(deviations), dtype=bool)
-            inlier_obs[order[: max(3, int(len(deviations) * 0.6))]] = True
+        # Reject only local outliers (compare each observation against its temporal neighbors within +/- 90 frames,
+        # NOT a single global median across 500 frames where slow optical-flow drift is expected!).
+        inlier_obs = np.ones(len(obs_frames_arr), dtype=bool)
+        if len(obs_frames_arr) >= 5:
+            local_devs = np.zeros(len(obs_frames_arr), dtype=np.float64)
+            for idx_k, fk in enumerate(obs_frames_arr):
+                nbr = np.abs(obs_frames_arr - fk) <= max(45.0, fps * 2.5)
+                if int(nbr.sum()) < 3:
+                    order = np.argsort(np.abs(obs_frames_arr - fk))[: min(5, len(obs_frames_arr))]
+                    local_med = np.median(obs_anchors_arr[order], axis=0)
+                else:
+                    local_med = np.median(obs_anchors_arr[nbr], axis=0)
+                local_devs[idx_k] = float(np.max(np.linalg.norm(obs_anchors_arr[idx_k] - local_med, axis=1)))
+            mad = float(np.median(local_devs))
+            keep_thresh = max(1.8, 3.5 * mad)
+            inlier_obs = local_devs <= keep_thresh
+            if int(inlier_obs.sum()) < 3:
+                order = np.argsort(local_devs)
+                inlier_obs = np.zeros(len(local_devs), dtype=bool)
+                inlier_obs[order[: max(3, int(len(local_devs) * 0.6))]] = True
 
         obs_f_clean = obs_frames_arr[inlier_obs]
         obs_a_clean = obs_anchors_arr[inlier_obs]
