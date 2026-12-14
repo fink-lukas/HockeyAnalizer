@@ -334,7 +334,12 @@ def run_pipeline(
                 f"Localizing against Arena Visual Memory '{arena_id}' ({len(views)} views, stride={arena_stride})",
             )
             arena_homs = localize_video_against_arena(
-                out_dir / "source.mp4", views, cache["player_boxes_by_frame"], actual_frames, stride=arena_stride
+                out_dir / "source.mp4",
+                views,
+                cache["player_boxes_by_frame"],
+                actual_frames,
+                stride=arena_stride,
+                arena_id=arena_id,
             )
             cache["arena_homographies"] = arena_homs
             cache["arena_id"] = arena_id

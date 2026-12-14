@@ -120,12 +120,22 @@ export interface Tripod3D {
   ptz_err_px?: number;
 }
 
+export interface ArenaAdSummary {
+  ad_id: string;
+  label: string;
+  source_clip: string;
+  frame_idx: number;
+  center_rink_xy: [number, number];
+}
+
 export interface ArenaProfile {
   arena_id: string;
   name: string;
   view_count: number;
+  ad_count?: number;
   tripod_3d?: Tripod3D | null;
   views: { view_id: string; source_clip: string; frame_idx: number; features: number }[];
+  ads?: ArenaAdSummary[];
 }
 
 export interface TracksPayload {

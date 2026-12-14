@@ -493,6 +493,7 @@ def apply_arena_to_clip(out_dir: Path, arena_id: str | None, stride: int = 6) ->
         cache["player_boxes_by_frame"],
         cache["actual_frames"],
         stride=stride,
+        arena_id=arena_id,
     )
     cache["arena_homographies"] = arena_homs
     cache["arena_id"] = arena_id

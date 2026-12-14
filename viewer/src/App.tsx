@@ -161,6 +161,8 @@ export default function App() {
   const [selectedArenaId, setSelectedArenaId] = useState<string>("");
   const [newArenaName, setNewArenaName] = useState<string>("");
   const [applyingArena, setApplyingArena] = useState(false);
+  const [pinningAd, setPinningAd] = useState(false);
+  const [pinAdLabel, setPinAdLabel] = useState<string>("");
 
   const [uploadJob, setUploadJob] = useState<{
     job_id: string;
@@ -528,19 +530,62 @@ export default function App() {
     );
   };
 
+  const handlePinAdBox = async (x1: number, y1: number, x2: number, y2: number) => {
+    if (!data || !activeClipId) return;
+    const arenaName =
+      newArenaName.trim() ||
+      arenas.find((a) => a.arena_id === selectedArenaId)?.name ||
+      activeClipId;
+    const res = await fetch("/api/arenas/add-ad", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        arena_name: arenaName,
+        clip_id: activeClipId,
+        frame: currentFrameIdx,
+        x1,
+        y1,
+        x2,
+        y2,
+        label: pinAdLabel.trim() || `Ad F${currentFrameIdx}`,
+      }),
+    });
+    setPinningAd(false);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Failed to pin ad landmark" }));
+      setCalibMsg(err.detail || "Failed to pin ad landmark");
+      return;
+    }
+    const meta: ArenaProfile = await res.json();
+    setPinAdLabel("");
+    setNewArenaName("");
+    setSelectedArenaId(meta.arena_id);
+    await fetchArenas();
+    setCalibMsg(
+      `Pinned permanent ad to "${meta.name}" (${meta.ad_count ?? 0} ads, ${meta.view_count} views).`
+    );
+  };
+
+  const handleDeleteArenaAd = async (arenaId: string, adId: string) => {
+    const res = await fetch(`/api/arenas/${arenaId}/ads/${adId}`, { method: "DELETE" });
+    if (res.ok) {
+      await fetchArenas();
+    }
+  };
+
   const handleApplyArena = async (arenaId: string | null) => {
     if (!activeClipId) return;
     setApplyingArena(true);
     setCalibMsg(
       arenaId
-        ? `Running RootSIFT Arena Visual Memory "${arenaId}" across full clip...`
+        ? `Running Arena Visual Memory v2 (GPU XFeat + Pinned Ads) "${arenaId}" across clip...`
         : "Reverting to automatic keypoint calibration..."
     );
     try {
       const res = await fetch(`/api/clips/${activeClipId}/apply-arena`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ arena_id: arenaId, stride: 6 }),
+        body: JSON.stringify({ arena_id: arenaId, stride: 12 }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: "Arena localization failed" }));
@@ -987,6 +1032,8 @@ export default function App() {
                       )
                     )
                   }
+                  pinningAd={pinningAd}
+                  onPinAdBox={handlePinAdBox}
                 />
               </div>
 
@@ -1077,7 +1124,8 @@ export default function App() {
                       {arenas.length === 0 && <option value="">No saved arenas yet</option>}
                       {arenas.map((a) => (
                         <option key={a.arena_id} value={a.arena_id}>
-                          {a.name} ({a.view_count} {a.view_count === 1 ? "view" : "views"})
+                          {a.name} ({a.view_count} {a.view_count === 1 ? "view" : "views"}
+                          {(a.ad_count ?? 0) > 0 ? ` · ${a.ad_count} ads` : ""})
                         </option>
                       ))}
                     </select>
@@ -1124,8 +1172,66 @@ export default function App() {
                     >
                       <BookmarkPlus size={13} /> Save Frame to Arena
                     </button>
+                    <button
+                      className={`btn btn-sm ${pinningAd ? "btn-primary" : ""}`}
+                      disabled={!currentFrame?.valid || calibrating}
+                      onClick={() => {
+                        setPinningAd((v) => !v);
+                        if (!pinningAd) {
+                          setCalibMsg(
+                            "Drag a box on the video over a permanent wall/board sign (e.g. JULIUS, DOMOLIFT, alperia) to pin it to this Arena."
+                          );
+                        }
+                      }}
+                      title="Box a permanent stadium ad sign (e.g. JULIUS) on this calibrated frame so future games lock onto it across zooms & seasons"
+                    >
+                      <Square size={13} /> {pinningAd ? "Cancel Pin Ad" : "Pin Ad"}
+                    </button>
+                    {pinningAd && (
+                      <input
+                        type="text"
+                        placeholder="Ad label (e.g. JULIUS)"
+                        value={pinAdLabel}
+                        onChange={(e) => setPinAdLabel(e.target.value)}
+                        style={{
+                          width: 135,
+                          padding: "4px 8px",
+                          borderRadius: 6,
+                          border: "1px solid #34d399",
+                          background: "var(--panel)",
+                          fontSize: 12,
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
+
+                {/* Pinned Permanent Ad Chips for Selected Arena */}
+                {(() => {
+                  const selArena = arenas.find((a) => a.arena_id === selectedArenaId);
+                  if (!selArena?.ads || selArena.ads.length === 0) return null;
+                  return (
+                    <div className="anchor-chips-row">
+                      <span className="mono" style={{ fontSize: 11 }}>
+                        Pinned Ads ({selArena.name}):
+                      </span>
+                      {selArena.ads.map((ad) => (
+                        <span key={ad.ad_id} className="anchor-chip">
+                          <span className="anchor-chip-jump" style={{ cursor: "default" }}>
+                            {ad.label}
+                          </span>
+                          <button
+                            className="anchor-chip-del"
+                            onClick={() => handleDeleteArenaAd(selArena.arena_id, ad.ad_id)}
+                            title="Remove pinned ad"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })()}
 
                 {/* Saved Manual Anchors Chips */}
                 {data.anchors && data.anchors.length > 0 && (

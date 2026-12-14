@@ -16,13 +16,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from pipeline.arena_memory import (
+    create_ad_landmark,
     create_reference_view,
     list_arenas,
+    load_arena_ads,
     load_arena_views,
     safe_arena_id,
+    save_arena_ads,
     save_arena_views,
 )
-from pipeline.homography import ManualAnchor, solve_manual_anchor_homography
+from pipeline.homography import ManualAnchor, detect_static_hud_mask, solve_manual_anchor_homography
 from pipeline.ptz_camera import (
     LineCorrespondence,
     estimate_3d_tripod_from_homographies,
@@ -97,9 +100,20 @@ class AddArenaViewRequest(BaseModel):
     frame: int
 
 
+class AddArenaAdRequest(BaseModel):
+    arena_name: str
+    clip_id: str
+    frame: int
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    label: str = ""
+
+
 class ApplyArenaRequest(BaseModel):
     arena_id: str | None = None
-    stride: int = 6
+    stride: int = 12
 
 
 def _safe_clip_dir(clip_id: str) -> Path:
@@ -292,17 +306,76 @@ def add_arena_view(req: AddArenaViewRequest) -> dict[str, Any]:
     views = load_arena_views(aid)
     view_id = f"{req.clip_id}_f{req.frame}"
     views = [v for v in views if v.view_id != view_id]
+    hud_mask = detect_static_hud_mask(d / "source.mp4", frame_bgr.shape[1], frame_bgr.shape[0])
     new_view = create_reference_view(
         frame_bgr,
         H_i2r,
         source_clip=req.clip_id,
         frame_idx=req.frame,
         player_boxes=player_boxes,
+        hud_mask_full=hud_mask,
         view_id=view_id,
     )
     views.append(new_view)
     meta = save_arena_views(aid, req.arena_name, views)
     return meta
+
+
+@app.post("/api/arenas/add-ad")
+def add_arena_ad(req: AddArenaAdRequest) -> dict[str, Any]:
+    """Pin a permanent stadium ad sign (e.g. JULIUS, DOMOLIFT, alperia) to an Arena Profile."""
+    import cv2
+    import numpy as np
+
+    d = _safe_clip_dir(req.clip_id)
+    tracks = json.loads((d / "tracks.json").read_text(encoding="utf-8"))
+    if not (0 <= req.frame < len(tracks["frames"])):
+        raise HTTPException(status_code=400, detail="Frame out of range")
+    fr_data = tracks["frames"][req.frame]
+    if not fr_data.get("valid") or not fr_data.get("H_r2i"):
+        raise HTTPException(status_code=400, detail="Calibrate this frame first before pinning an ad")
+
+    H_r2i = np.array(fr_data["H_r2i"], dtype=np.float64).reshape(3, 3)
+    H_i2r = np.linalg.inv(H_r2i)
+    H_i2r = H_i2r / H_i2r[2, 2]
+
+    cap = cv2.VideoCapture(str(d / "source.mp4"))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, req.frame)
+    ok, frame_bgr = cap.read()
+    cap.release()
+    if not ok:
+        raise HTTPException(status_code=500, detail="Could not read video frame")
+
+    aid = safe_arena_id(req.arena_name)
+    ads = load_arena_ads(aid)
+    try:
+        new_ad = create_ad_landmark(
+            frame_bgr,
+            H_i2r,
+            (req.x1, req.y1, req.x2, req.y2),
+            label=req.label,
+            source_clip=req.clip_id,
+            frame_idx=req.frame,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    ads.append(new_ad)
+    return save_arena_ads(aid, req.arena_name, ads)
+
+
+@app.delete("/api/arenas/{arena_id}/ads/{ad_id}")
+def delete_arena_ad(arena_id: str, ad_id: str) -> dict[str, Any]:
+    """Remove a pinned permanent ad landmark from an Arena Profile."""
+    aid = safe_arena_id(arena_id)
+    ads = [a for a in load_arena_ads(aid) if a.ad_id != ad_id]
+    meta_file = PROJECT_ROOT / "data" / "arenas" / aid / "meta.json"
+    display_name = aid
+    if meta_file.exists():
+        try:
+            display_name = json.loads(meta_file.read_text(encoding="utf-8")).get("name", aid)
+        except Exception:
+            pass
+    return save_arena_ads(aid, display_name, ads)
 
 
 @app.post("/api/clips/{clip_id}/apply-arena")

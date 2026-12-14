@@ -37,6 +37,8 @@ interface VideoOverlayCanvasProps {
   onDeletePoint: (index: number) => void;
   onAddLine: (line: AnchorLine) => void;
   onMoveLineEndpoint: (lineIdx: number, end: 1 | 2, imgX: number, imgY: number) => void;
+  pinningAd?: boolean;
+  onPinAdBox?: (x1: number, y1: number, x2: number, y2: number) => void;
 }
 
 function projectPt(H: number[], x: number, y: number): [number, number] | null {
@@ -74,11 +76,16 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
   onDeletePoint,
   onAddLine,
   onMoveLineEndpoint,
+  pinningAd = false,
+  onPinAdBox,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [draggingPinIdx, setDraggingPinIdx] = useState<number | null>(null);
   const [draggingLineEnd, setDraggingLineEnd] = useState<{ idx: number; end: 1 | 2 } | null>(null);
   const [drawingLine, setDrawingLine] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(
+    null
+  );
+  const [drawingAdBox, setDrawingAdBox] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(
     null
   );
 
@@ -98,6 +105,13 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pinningAd) {
+      if (e.button !== 0) return;
+      const { imgX, imgY } = clientToImg(e);
+      (e.target as HTMLCanvasElement).setPointerCapture(e.pointerId);
+      setDrawingAdBox({ x1: imgX, y1: imgY, x2: imgX, y2: imgY });
+      return;
+    }
     if (!calibrating) return;
     const { imgX, imgY, cssX, cssY, sx, sy } = clientToImg(e);
 
@@ -147,6 +161,11 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pinningAd && drawingAdBox !== null) {
+      const { imgX, imgY } = clientToImg(e);
+      setDrawingAdBox((prev) => (prev ? { ...prev, x2: imgX, y2: imgY } : null));
+      return;
+    }
     if (!calibrating) return;
     if (draggingPinIdx !== null) {
       const { imgX, imgY } = clientToImg(e);
@@ -161,6 +180,17 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
   };
 
   const handlePointerUp = () => {
+    if (pinningAd && drawingAdBox !== null) {
+      const x1 = Math.min(drawingAdBox.x1, drawingAdBox.x2);
+      const y1 = Math.min(drawingAdBox.y1, drawingAdBox.y2);
+      const x2 = Math.max(drawingAdBox.x1, drawingAdBox.x2);
+      const y2 = Math.max(drawingAdBox.y1, drawingAdBox.y2);
+      setDrawingAdBox(null);
+      if (x2 - x1 >= 24 && y2 - y1 >= 16 && onPinAdBox) {
+        onPinAdBox(x1, y1, x2, y2);
+      }
+      return;
+    }
     if (draggingPinIdx !== null) {
       setDraggingPinIdx(null);
       return;
@@ -594,6 +624,22 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
         ctx.stroke();
       }
     }
+
+    // 4. Pin Permanent Ad Box Preview
+    if (drawingAdBox) {
+      const x = Math.min(drawingAdBox.x1, drawingAdBox.x2) * sx;
+      const y = Math.min(drawingAdBox.y1, drawingAdBox.y2) * sy;
+      const w = Math.abs(drawingAdBox.x2 - drawingAdBox.x1) * sx;
+      const h = Math.abs(drawingAdBox.y2 - drawingAdBox.y1) * sy;
+      ctx.save();
+      ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = "#34d399";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+    }
   }, [
     videoWidth,
     videoHeight,
@@ -617,13 +663,16 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
     perPointErrs,
     draggingPinIdx,
     drawingLine,
+    pinningAd,
+    drawingAdBox,
   ]);
 
+  const interactive = calibrating || pinningAd;
   return (
     <canvas
       ref={canvasRef}
       onContextMenu={(e) => {
-        if (calibrating) e.preventDefault();
+        if (interactive) e.preventDefault();
       }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -633,8 +682,8 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
         inset: 0,
         width: "100%",
         height: "100%",
-        pointerEvents: calibrating ? "auto" : "none",
-        cursor: calibrating ? (draggingPinIdx !== null ? "grabbing" : "crosshair") : "default",
+        pointerEvents: interactive ? "auto" : "none",
+        cursor: interactive ? (draggingPinIdx !== null ? "grabbing" : "crosshair") : "default",
       }}
     />
   );

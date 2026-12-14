@@ -73,9 +73,9 @@ def check_homography_geometry(
     det = dx[0] * dy[1] - dx[1] * dy[0]
     if det <= 0.0 or dx[0] <= 0.0 or dy[1] <= 0.0:
         return False
-    # Allow realistic oblique end-zone camera pans (boards tilt sharply at corners),
+    # Allow realistic oblique end-zone camera pans (boards tilt sharply at zoomed corners),
     # while still rejecting 90-deg / 180-deg flipped fits.
-    if abs(dx[1]) > 1.35 * dx[0] or abs(dy[0]) > 2.8 * dy[1]:
+    if abs(dx[1]) > 2.25 * dx[0] or abs(dy[0]) > 2.8 * dy[1]:
         return False
     norm_dx = float(np.linalg.norm(dx))
     norm_dy = float(np.linalg.norm(dy))
@@ -202,6 +202,80 @@ def estimate_frame_homography(
     )
 
 
+def detect_static_hud_mask(
+    video_path: Path,
+    out_w: int,
+    out_h: int,
+    num_samples: int = 8,
+) -> np.ndarray:
+    """Detect static TV scorebugs, clocks, and channel logos across a clip automatically.
+
+    Starts with conservative corner boxes and expands to any crisp, low-temporal-variance HUD
+    elements in the outer screen bands whenever camera motion is present across sampled frames.
+    Returns a uint8 mask (255 = arena, 0 = HUD/scorebug) of shape (out_h, out_w).
+    """
+    mask = np.full((out_h, out_w), 255, dtype=np.uint8)
+    mask[: int(out_h * 0.14), : int(out_w * 0.28)] = 0  # top-left scorebug
+    mask[: int(out_h * 0.16), int(out_w * 0.82) :] = 0  # top-right channel/club bug
+    mask[int(out_h * 0.84) :, : int(out_w * 0.42)] = 0  # bottom-left goal graphic banner
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return mask
+
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    sw, sh = 320, 180
+    frames_small: list[np.ndarray] = []
+    if total >= num_samples:
+        idxs = np.linspace(0, max(1, total - 2), num_samples, dtype=int)
+        for fi in idxs:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
+            ok, fr = cap.read()
+            if ok:
+                frames_small.append(cv2.resize(fr, (sw, sh)).astype(np.float32))
+    cap.release()
+
+    if len(frames_small) < 4:
+        return mask
+
+    arr = np.stack(frames_small, axis=0)
+    std = arr.std(axis=0).mean(axis=2)  # (sh, sw)
+    # Only run temporal static-HUD detection when camera pans/moves across sampled frames
+    if float(np.mean(std > 10.0)) < 0.35:
+        return mask
+
+    gray0 = cv2.cvtColor(frames_small[0].astype(np.uint8), cv2.COLOR_BGR2GRAY)
+    gx = np.abs(cv2.Sobel(gray0, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray0, cv2.CV_32F, 0, 1, ksize=3))
+    edge = (gx + gy) > 26.0
+
+    # Restrict to outer TV HUD zones (avoid masking genuine static features on a paused ice area)
+    yy, xx = np.mgrid[0:sh, 0:sw]
+    in_outer_band = (
+        (yy < sh * 0.34)
+        | (yy > sh * 0.78)
+        | (xx < sw * 0.32)
+        | (xx > sw * 0.75)
+    )
+    in_deep_center = (xx > sw * 0.26) & (xx < sw * 0.74) & (yy > sh * 0.20) & (yy < sh * 0.80)
+    raw_hud = ((std < 3.5) & edge & in_outer_band & (~in_deep_center)).astype(np.uint8)
+
+    # Filter tiny isolated pixels, then dilate generously to cover text/borders inside the scorebug
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(raw_hud, connectivity=8)
+    cleaned = np.zeros_like(raw_hud)
+    for lbl in range(1, num_lbl):
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= 10:
+            cleaned[labels == lbl] = 255
+
+    if np.any(cleaned):
+        kernel = np.ones((15, 15), dtype=np.uint8)
+        dilated = cv2.dilate(cleaned, kernel, iterations=1)
+        hud_resized = cv2.resize(dilated, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+        mask[hud_resized > 0] = 0
+
+    return mask
+
+
 def compute_player_masked_camera_motion(
     video_path: Path,
     player_boxes_by_frame: dict[int, list[list[float]]],
@@ -223,11 +297,8 @@ def compute_player_masked_camera_motion(
     S = np.diag([scale, scale, 1.0])
     S_inv = np.diag([1.0 / scale, 1.0 / scale, 1.0])
 
-    # Static base mask excluding common TV scorebug/logo corners (top 12% corners, bottom 12% left)
-    base_mask = np.full((sh, sw), 255, dtype=np.uint8)
-    base_mask[: int(sh * 0.14), : int(sw * 0.28)] = 0  # top-left scorebug
-    base_mask[: int(sh * 0.16), int(sw * 0.82) :] = 0  # top-right channel/club bug
-    base_mask[int(sh * 0.84) :, : int(sw * 0.42)] = 0  # bottom-left goal graphic banner
+    # Auto-detect TV scorebugs/channel logos across the clip so they never pin optical flow
+    base_mask = detect_static_hud_mask(video_path, sw, sh)
 
     inter_M: dict[int, np.ndarray] = {}  # t -> H mapping full-res frame t -> frame t+1
     scene_cuts: set[int] = set()
@@ -439,13 +510,19 @@ def stabilize_homographies_globally(
     if n == 0:
         return []
 
-    # Build maximal contiguous camera shots connected by valid inter_M and no scene cut
+    # Build maximal contiguous camera shots; bridge 1-3 frame optical-flow blur gaps cleanly
     shots: list[tuple[int, int]] = []
     start = 0
+    missing_run = 0
     for f in range(1, n):
-        if f in scene_cuts or (f - 1) not in inter_M:
+        if (f - 1) not in inter_M:
+            missing_run += 1
+        else:
+            missing_run = 0
+        if f in scene_cuts or missing_run >= 4:
             shots.append((start, f - 1))
             start = f
+            missing_run = 0
     shots.append((start, n - 1))
 
     # Canonical 4 reference-frame image anchors
@@ -518,7 +595,7 @@ def stabilize_homographies_globally(
                 strong = [
                     f
                     for f in kp_valid
-                    if raw_homographies[f].num_inliers >= 42 and raw_homographies[f].reproj_err_px <= 2.2
+                    if raw_homographies[f].num_inliers >= 48 and raw_homographies[f].reproj_err_px <= 4.2
                 ]
                 arena_pick = strong if len(strong) >= 2 else kp_valid
                 merged_map: dict[int, tuple[np.ndarray, float]] = {}
@@ -593,7 +670,7 @@ def stabilize_homographies_globally(
             strong = [
                 f
                 for f in kp_valid
-                if raw_homographies[f].num_inliers >= 42 and raw_homographies[f].reproj_err_px <= 2.2
+                if raw_homographies[f].num_inliers >= 48 and raw_homographies[f].reproj_err_px <= 4.2
             ]
             use_anc = strong if len(strong) >= 2 else kp_valid
             anc_H_r2i = [raw_homographies[f].H_rink_to_img for f in use_anc if raw_homographies[f].H_rink_to_img is not None]
@@ -653,8 +730,10 @@ def stabilize_homographies_globally(
 
         cur = np.eye(3, dtype=np.float64)
         for f in range(r + 1, s1 + 1):
-            cur = inter_M[f - 1] @ cur
-            cur = cur / cur[2, 2]
+            step_M = inter_M.get(f - 1)
+            if step_M is not None:
+                cur = step_M @ cur
+                cur = cur / cur[2, 2]
             try:
                 inv_cur = np.linalg.inv(cur)
                 inv_cur = inv_cur / inv_cur[2, 2]
@@ -665,12 +744,14 @@ def stabilize_homographies_globally(
 
         cur_inv = np.eye(3, dtype=np.float64)
         for f in range(r - 1, s0 - 1, -1):
-            try:
-                M_inv = np.linalg.inv(inter_M[f])
-            except np.linalg.LinAlgError:
-                break
-            cur_inv = M_inv @ cur_inv
-            cur_inv = cur_inv / cur_inv[2, 2]
+            step_M = inter_M.get(f)
+            if step_M is not None:
+                try:
+                    M_inv = np.linalg.inv(step_M)
+                except np.linalg.LinAlgError:
+                    break
+                cur_inv = M_inv @ cur_inv
+                cur_inv = cur_inv / cur_inv[2, 2]
             try:
                 fwd_cur = np.linalg.inv(cur_inv)
                 fwd_cur = fwd_cur / fwd_cur[2, 2]

@@ -212,6 +212,7 @@ def fit_ptz_to_homography_with_err(
     tripod: TripodCameraModel,
     H_r2i_init: np.ndarray,
     spec: RinkSpec = IIHF_RINK,
+    init_ptz: tuple[float, float, float, float] | None = None,
 ) -> tuple[PTZPose, float] | None:
     """Project any noisy 8-DOF homography onto the exact 4-DOF PTZ manifold of a known 3D tripod,
     also returning the median pixel discrepancy against the input homography on visible ice.
@@ -234,12 +235,17 @@ def fit_ptz_to_homography_with_err(
     img_pts = px[in_frame]
 
     C = np.array(tripod.position_m, dtype=np.float64)
-    mean_r = r_pts.mean(axis=0)
-    dx = mean_r[0] - C[0]
-    dy = C[1] - mean_r[1]
-    x0 = np.array([math.atan2(-dx, max(1.0, dy)), math.atan2(C[2], math.hypot(dx, dy)), 0.0, tripod.img_w * 1.05])
     lb = np.array([-1.50, 0.03, -0.25, tripod.img_w * 0.30])
     ub = np.array([1.50, 1.35, 0.25, tripod.img_w * 4.5])
+    if init_ptz is not None:
+        x0 = np.clip(np.array(init_ptz, dtype=np.float64), lb + 1e-4, ub - 1e-4)
+        max_nfev = 65
+    else:
+        mean_r = r_pts.mean(axis=0)
+        dx = mean_r[0] - C[0]
+        dy = C[1] - mean_r[1]
+        x0 = np.array([math.atan2(-dx, max(1.0, dy)), math.atan2(C[2], math.hypot(dx, dy)), 0.0, tripod.img_w * 1.05])
+        max_nfev = 120
 
     def res(p):
         H = homography_from_ptz(C, p[0], p[1], p[2], p[3], tripod.img_w, tripod.img_h)
@@ -247,7 +253,7 @@ def fit_ptz_to_homography_with_err(
         z = np.where(np.abs(h[:, 2:3]) < 1e-6, 1e-6, h[:, 2:3])
         return ((h[:, :2] / z) - img_pts).ravel()
 
-    sol = least_squares(res, x0, bounds=(lb, ub), method="trf", loss="soft_l1", f_scale=4.0, max_nfev=120)
+    sol = least_squares(res, x0, bounds=(lb, ub), method="trf", loss="soft_l1", f_scale=4.0, max_nfev=max_nfev)
     pan, tilt, roll, f_px = sol.x
     H_r2i = homography_from_ptz(C, pan, tilt, roll, f_px, tripod.img_w, tripod.img_h)
     H_i2r = np.linalg.inv(H_r2i)
@@ -544,9 +550,12 @@ def solve_shot_ptz_trajectory(
             anchor_R[f_idx] = _rotation_from_pan_tilt_roll(pose.pan_rad, pose.tilt_rad, pose.roll_rad)
             anchor_f[f_idx] = pose.focal_px
     else:
-        # Pick up to ~28 well-distributed, highest-confidence anchors (always keeping endpoints + gap edges)
+        # Scale anchor budget with shot length (~1 anchor per 0.75s, up to 360) so long
+        # full-period shots keep dense anchors instead of drifting across 12s+ gaps!
+        shot_len = max(1, shot_end - shot_start + 1)
+        n_buckets = max(24, min(360, int(round(shot_len / max(fps * 0.75, 10.0)))))
         n_anc = len(anchor_frames)
-        if n_anc <= 28:
+        if n_anc <= n_buckets + 4:
             selected_idxs = list(range(n_anc))
         else:
             weights = anchor_weights if (anchor_weights and len(anchor_weights) == n_anc) else [1.0] * n_anc
@@ -557,8 +566,8 @@ def solve_shot_ptz_trajectory(
                 if anchor_frames[i + 1] - anchor_frames[i] >= gap_thresh:
                     chosen.add(i)
                     chosen.add(i + 1)
-            # Pick highest-weight anchor in each of 24 evenly spaced buckets
-            buckets = np.array_split(np.arange(n_anc), 24)
+            # Pick highest-weight anchor in each evenly spaced bucket
+            buckets = np.array_split(np.arange(n_anc), n_buckets)
             for b in buckets:
                 if len(b) > 0:
                     best_i = int(max(b, key=lambda idx: weights[int(idx)]))
@@ -566,11 +575,15 @@ def solve_shot_ptz_trajectory(
             selected_idxs = sorted(chosen)
 
         fitted: list[tuple[int, PTZPose, float]] = []
+        last_ptz: tuple[float, float, float, float] | None = None
         for idx in selected_idxs:
             f_idx = anchor_frames[idx]
-            fit = fit_ptz_to_homography_with_err(tripod, anchor_H_r2i[idx], spec=spec)
+            fit = fit_ptz_to_homography_with_err(
+                tripod, anchor_H_r2i[idx], spec=spec, init_ptz=last_ptz
+            )
             if fit is not None:
                 fitted.append((f_idx, fit[0], fit[1]))
+                last_ptz = (fit[0].pan_rad, fit[0].tilt_rad, fit[0].roll_rad, fit[0].focal_px)
 
         if not fitted:
             return None
