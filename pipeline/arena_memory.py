@@ -683,8 +683,8 @@ def _match_ad_landmarks_on_frame(
             c_rk = project_points(ad.H_patch_to_rink, c_patch)
             c_q = project_points(hint_H_r2i, c_rk)
             if np.all(np.isfinite(c_q)):
-                pad_x = max(140.0, float(c_q[:, 0].ptp()) * 0.65)
-                pad_y = max(90.0, float(c_q[:, 1].ptp()) * 0.65)
+                pad_x = max(140.0, float(np.ptp(c_q[:, 0])) * 0.65)
+                pad_y = max(90.0, float(np.ptp(c_q[:, 1])) * 0.65)
                 qx0 = max(0, int(c_q[:, 0].min() - pad_x))
                 qy0 = max(0, int(c_q[:, 1].min() - pad_y))
                 qx1 = min(img_w, int(c_q[:, 0].max() + pad_x))
@@ -1235,6 +1235,8 @@ def localize_video_against_arena(
 
     if use_gpu_seq:
         f_idx = 0
+        kf_done = 0
+        kf_hits = 0
         last_valid_H: np.ndarray | None = None
         last_valid_idx = -9999
         while f_idx < total_frames:
@@ -1259,9 +1261,13 @@ def localize_video_against_arena(
                         dense_ref_cache=dense_ref_cache,
                     )
                     out[f_idx] = res
+                    kf_done += 1
                     if res.valid and res.H_img_to_rink is not None:
+                        kf_hits += 1
                         last_valid_H = res.H_img_to_rink
                         last_valid_idx = f_idx
+                    if total_frames > 4000 and kf_done % 250 == 0:
+                        print(f"[arena] Keyframe {f_idx}/{total_frames} (hits={kf_hits}/{kf_done})", flush=True)
             f_idx += 1
         cap.release()
         return out
