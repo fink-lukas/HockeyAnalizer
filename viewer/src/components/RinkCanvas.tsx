@@ -29,6 +29,7 @@ interface RinkCanvasProps {
   showRefs: boolean;
   showPuck: boolean;
   showCameraFov: boolean;
+  highlightedTrackIds?: Set<number> | null;
   overrideH?: number[] | null;
   drawTool: DrawTool;
   drawColor: string;
@@ -91,6 +92,7 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
   showRefs,
   showPuck,
   showCameraFov,
+  highlightedTrackIds = null,
   overrideH = null,
   drawTool,
   drawColor,
@@ -587,9 +589,15 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
         const team = getEffectiveTeam(p);
         const fillCol = teamColors[team] || "#94a3b8";
         const isSelected = selectedTrackId === p.id;
+        const isDimmed = Boolean(
+          highlightedTrackIds && p.role === "player" && !highlightedTrackIds.has(p.id) && !isSelected
+        );
         const px = mx(p.x);
         const py = my(p.y);
         const rad = p.role === "goaltender" ? Math.max(8, 0.92 * s) : Math.max(7, 0.78 * s);
+
+        ctx.save();
+        if (isDimmed) ctx.globalAlpha = 0.18;
 
         // Selection halo
         if (isSelected) {
@@ -598,6 +606,24 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
           ctx.strokeStyle = "#38bdf8";
           ctx.lineWidth = 2.5;
           ctx.stroke();
+        }
+
+        // Puck-carrier possession halo (highlights WHO carries the puck clearly!)
+        const isCarrier =
+          showPuck &&
+          frame.puck &&
+          frame.puck.mode === "carry" &&
+          frame.puck.carrier_id === p.id;
+        if (isCarrier) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(px, py, rad + 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(249, 115, 22, 0.24)";
+          ctx.fill();
+          ctx.strokeStyle = "#f97316";
+          ctx.lineWidth = 2.6;
+          ctx.stroke();
+          ctx.restore();
         }
 
         // Shadow
@@ -638,26 +664,52 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
           ctx.fillStyle = "#0f172a";
           ctx.fillText(`${Math.round(p.speed_kmh)}`, px, py + rad + 8);
         }
+        ctx.restore();
       }
 
-      // Puck (optional toggle — off by default until TrackNetV3 puck model is added)
+      // Puck (possession-first: tucked cleanly on carrier during carry, bold black+orange during pass/shot flight, green GOAL ring in net!)
       if (showPuck && frame.puck) {
         const px = mx(frame.puck.x);
         const py = my(frame.puck.y);
+        const isGoal = frame.puck.mode === "goal";
+        const isCarry = frame.puck.mode === "carry" && frame.puck.carrier_id != null;
         ctx.save();
-        if (frame.puck.interpolated) {
-          ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = "#f97316";
-          ctx.lineWidth = 2;
+        if (isGoal) {
           ctx.beginPath();
-          ctx.arc(px, py, 6, 0, Math.PI * 2);
+          ctx.arc(px, py, 10, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(34, 197, 94, 0.28)";
+          ctx.fill();
+          ctx.strokeStyle = "#22c55e";
+          ctx.lineWidth = 2.4;
           ctx.stroke();
-        } else {
+
           ctx.fillStyle = "#09090b";
+          ctx.beginPath();
+          ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (isCarry) {
+          ctx.fillStyle = "#09090b";
+          ctx.strokeStyle = "#f97316";
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else if (frame.puck.interpolated) {
+          ctx.setLineDash([3, 3]);
+          ctx.fillStyle = "rgba(9, 9, 11, 0.7)";
           ctx.strokeStyle = "#f97316";
           ctx.lineWidth = 2.2;
           ctx.beginPath();
           ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = "#09090b";
+          ctx.strokeStyle = "#f97316";
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(px, py, 5.8, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
         }
@@ -749,6 +801,7 @@ export const RinkCanvas: React.FC<RinkCanvasProps> = ({
     showRefs,
     showPuck,
     showCameraFov,
+    highlightedTrackIds,
     overrideH,
     shapes,
     draftShape,

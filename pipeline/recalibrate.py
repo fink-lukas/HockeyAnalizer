@@ -22,9 +22,12 @@ from pipeline.puck import PuckObservation, build_puck_trajectory
 from pipeline.rink_template import IIHF_RINK, is_inside_rink, rink_zone
 from pipeline.tracking import (
     TrackDetection,
-    classify_teams_whole_clip,
+    classify_roles_and_teams,
+    deduplicate_frame_detections,
     interpolate_player_gaps,
     smooth_player_trajectories,
+    split_teleported_tracks,
+    stitch_tracks_in_rink_space,
 )
 
 CACHE_FILENAME = "pipeline_cache.pkl"
@@ -196,9 +199,39 @@ def build_tracks_payload_from_cache(
                 )
             )
 
-    teams_meta = classify_teams_whole_clip(all_detections, raw_jersey_samples, spec=IIHF_RINK)
+    # Lazy-compute & cache DINOv2 + ice-masked visual track appearances (~0.6s on GPU once per clip!)
+    track_appearances: dict[int, dict[str, Any]] | None = cache.get("track_appearances")
+    if not track_appearances and (out_dir / "source.mp4").exists() and raw_dets_by_frame:
+        try:
+            from pipeline.appearance import extract_track_appearances
 
-    # Evaluate physics health BEFORE trajectory smoothing so raw homography anomalies are caught!
+            track_appearances = extract_track_appearances(out_dir / "source.mp4", raw_dets_by_frame)
+            if track_appearances:
+                cache["track_appearances"] = track_appearances
+                cache_path = out_dir / CACHE_FILENAME
+                if cache_path.exists():
+                    with cache_path.open("wb") as fp:
+                        pickle.dump(cache, fp, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            track_appearances = None
+
+    # 0. Deduplicate overlapping cross-class boxes & banner-sliced referees before tracking
+    all_detections = deduplicate_frame_detections(all_detections, post_interp=False)
+
+    # 1. Split any BoT-SORT single-frame ID-swap teleports on the 2D rink BEFORE role/team voting
+    all_detections, parent_map = split_teleported_tracks(all_detections, fps=fps)
+
+    # 2. Unified DINOv2 + ice-masked color role (Player/Goalie/Referee) and Home/Away team classifier
+    teams_meta = classify_roles_and_teams(
+        all_detections,
+        track_appearances,
+        raw_jersey_samples,
+        fps=fps,
+        spec=IIHF_RINK,
+        parent_map=parent_map,
+    )
+
+    # Evaluate physics health BEFORE stitching/smoothing so raw homography anomalies are caught honestly!
     health_list, health_summary = evaluate_calibration_health(
         smoothed_homographies,
         all_detections,
@@ -207,8 +240,25 @@ def build_tracks_payload_from_cache(
         spec=IIHF_RINK,
     )
 
-    # Bridge brief occlusion gaps (< 0.55s) & drop 1-3 frame ghost false positives so players stop popping in/out
-    all_detections = interpolate_player_gaps(all_detections, fps=fps)
+    # 3. Global 2D metric rink-space Hungarian tracklet stitching (with bench-change boundary guard!)
+    all_detections = stitch_tracks_in_rink_space(
+        all_detections,
+        track_appearances,
+        fps=fps,
+        spec=IIHF_RINK,
+        parent_map=parent_map,
+    )
+
+    # 4. Smooth Hermite cubic-spline interpolation across occlusion/stitched gaps + ghost pruning
+    H_r2i_by_frame = {
+        fh.frame_idx: fh.H_rink_to_img
+        for fh in smoothed_homographies
+        if fh.valid and fh.H_rink_to_img is not None
+    }
+    all_detections = interpolate_player_gaps(
+        all_detections, fps=fps, spec=IIHF_RINK, H_r2i_by_frame=H_r2i_by_frame
+    )
+    all_detections = deduplicate_frame_detections(all_detections, post_interp=True)
 
     smooth_player_trajectories(
         all_detections,
@@ -216,13 +266,66 @@ def build_tracks_payload_from_cache(
         savgol_window=max(7, int(round(fps * 0.35)) | 1),
         spec=IIHF_RINK,
     )
-    puck_traj = build_puck_trajectory(
-        puck_obs_by_frame, valid_frames, segment_by_frame, fps=fps, spec=IIHF_RINK
-    )
 
     dets_by_frame: dict[int, list[TrackDetection]] = defaultdict(list)
     for d in all_detections:
         dets_by_frame[d.frame_idx].append(d)
+
+    # Phase-1 Zero-Label Puck Detection (camera-warped 3-frame dark motion + YOLO1280, cached once per clip!)
+    puck_cands_px: dict[int, list[dict[str, Any]]] | None = cache.get("puck_candidates_v1")
+    if puck_cands_px is None and len(valid_frames) >= 10 and (out_dir / "source.mp4").exists():
+        try:
+            from pipeline.puck_detector import detect_puck_candidates_for_clip
+
+            puck_cands_px = detect_puck_candidates_for_clip(
+                out_dir / "source.mp4",
+                smoothed_homographies,
+                inter_M,
+                player_boxes_by_frame,
+                spec=IIHF_RINK,
+            )
+            cache["puck_candidates_v1"] = puck_cands_px
+            cache_path = out_dir / CACHE_FILENAME
+            if cache_path.exists():
+                with cache_path.open("wb") as fp:
+                    pickle.dump(cache, fp, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            puck_cands_px = None
+
+    if puck_cands_px:
+        # Project enhanced puck candidates through the current stabilized homographies
+        fused_puck_obs: dict[int, list[PuckObservation]] = defaultdict(list)
+        for f_idx, c_list in puck_cands_px.items():
+            if f_idx >= actual_frames:
+                continue
+            fh = smoothed_homographies[f_idx]
+            if not fh.valid or fh.H_img_to_rink is None:
+                continue
+            for c in c_list:
+                bx1, by1, bx2, by2 = c["bbox"]
+                px, py = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+                rx, ry = project_points(fh.H_img_to_rink, np.array([px, py]))
+                fused_puck_obs[f_idx].append(
+                    PuckObservation(
+                        f_idx, float(rx), float(ry), float(c["conf"]), c["bbox"], source=str(c.get("source", "yolo1280"))
+                    )
+                )
+        # Also include original raw_dets puck observations as backup if not already covered
+        for f_idx, orig_list in puck_obs_by_frame.items():
+            if not fused_puck_obs.get(f_idx):
+                fused_puck_obs[f_idx].extend(orig_list)
+        puck_obs_input = fused_puck_obs
+    else:
+        puck_obs_input = puck_obs_by_frame
+
+    puck_traj = build_puck_trajectory(
+        puck_obs_input,
+        valid_frames,
+        segment_by_frame,
+        fps=fps,
+        spec=IIHF_RINK,
+        players_by_frame=dets_by_frame,
+    )
 
     zone_counts = {"left": 0, "neutral": 0, "right": 0}
     max_speed_home = 0.0
@@ -263,12 +366,16 @@ def build_tracks_payload_from_cache(
         puck_out = None
         if f_idx in puck_traj:
             pk = puck_traj[f_idx]
+            is_detected = bool(pk.bbox) and (not pk.interpolated) and (pk.mode != "goal")
             puck_out = {
                 "x": round(pk.x_m, 2),
                 "y": round(pk.y_m, 2),
                 "conf": round(pk.conf, 2),
                 "interpolated": pk.interpolated,
                 "speed_kmh": round(pk.speed_kmh, 1),
+                "mode": pk.mode,
+                "carrier_id": pk.carrier_id,
+                "bbox": [round(float(v), 1) for v in pk.bbox] if is_detected else None,
             }
         h_r2i_flat = (
             [round(float(v), 6) for v in fh.H_rink_to_img.ravel()]
@@ -304,7 +411,7 @@ def build_tracks_payload_from_cache(
         "debug_video_file": "debug.mp4" if (out_dir / "debug.mp4").exists() else None,
         "has_cache": True,
         "arena_id": active_arena_id,
-        "fps": round(fps, 3),
+        "fps": round(fps, 6),
         "width": img_w,
         "height": img_h,
         "total_frames": actual_frames,

@@ -6,6 +6,8 @@ import {
   Check,
   Circle,
   Crosshair,
+  Eye,
+  Filter,
   Flame,
   Gauge,
   Grid,
@@ -128,13 +130,17 @@ export default function App() {
   const [showSpeeds, setShowSpeeds] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(false);
   const [showRefs, setShowRefs] = useState(true);
-  const [showPuck, setShowPuck] = useState(false);
+  const [showPuck, setShowPuck] = useState(true);
   const [showCameraFov, setShowCameraFov] = useState(true);
 
   const [drawTool, setDrawTool] = useState<DrawTool>("select");
   const [drawColor, setDrawColor] = useState(DRAW_COLORS[0]);
   const [shapes, setShapes] = useState<TelestrationShape[]>([]);
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null);
+  const [showSpeedFilter, setShowSpeedFilter] = useState(false);
+  const [speedTeamFilter, setSpeedTeamFilter] = useState<"all" | "home" | "away">("all");
+  const [minSpeedFilter, setMinSpeedFilter] = useState<number>(0);
+  const [isolateSpeedFiltered, setIsolateSpeedFiltered] = useState(false);
 
   // Manual Keyframe Anchor Calibration State (unlimited points + drawn lines + live preview!)
   const [calibrating, setCalibrating] = useState(false);
@@ -214,6 +220,7 @@ export default function App() {
         );
         setCurrentFrameIdx(0);
         setSelectedTrackId(null);
+        setIsolateSpeedFiltered(false);
         setShapes([]);
         setIsPlaying(false);
         setCalibrating(false);
@@ -245,20 +252,60 @@ export default function App() {
   }, [uploadJob, fetchClips]);
 
   useEffect(() => {
+    const v = videoRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (
+            cb: (now: number, meta: { mediaTime: number }) => void
+          ) => number;
+          cancelVideoFrameCallback?: (handle: number) => void;
+        })
+      | null;
+    if (!v || !data) return;
+
+    const syncFromTime = (tSec: number) => {
+      const idx = Math.max(
+        0,
+        Math.min(data.frames.length - 1, Math.round(tSec * data.fps))
+      );
+      setCurrentFrameIdx(idx);
+    };
+
+    const onSeeked = () => {
+      if (!calibrating) syncFromTime(v.currentTime);
+    };
+    v.addEventListener("seeked", onSeeked);
+
+    // Prefer requestVideoFrameCallback so boxes/rink track the exact composited video frame!
+    if (typeof v.requestVideoFrameCallback === "function") {
+      let handle = 0;
+      let cancelled = false;
+      const onFrame = (_now: number, meta: { mediaTime: number }) => {
+        if (cancelled) return;
+        if (!calibrating && !v.seeking) {
+          syncFromTime(meta.mediaTime);
+        }
+        handle = v.requestVideoFrameCallback!(onFrame);
+      };
+      handle = v.requestVideoFrameCallback(onFrame);
+      return () => {
+        cancelled = true;
+        v.removeEventListener("seeked", onSeeked);
+        v.cancelVideoFrameCallback?.(handle);
+      };
+    }
+
     let raf = 0;
     const tick = () => {
-      const v = videoRef.current;
-      if (v && data && !calibrating) {
-        const idx = Math.max(
-          0,
-          Math.min(data.frames.length - 1, Math.round(v.currentTime * data.fps))
-        );
-        setCurrentFrameIdx(idx);
+      if (!calibrating && !v.seeking) {
+        syncFromTime(v.currentTime);
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      v.removeEventListener("seeked", onSeeked);
+      cancelAnimationFrame(raf);
+    };
   }, [data, calibrating]);
 
   // Live debounced preview homography whenever >= 4 constraints (points + drawn lines) are placed or dragged!
@@ -310,7 +357,7 @@ export default function App() {
     (idx: number) => {
       if (!data || !videoRef.current) return;
       const clamped = Math.max(0, Math.min(data.frames.length - 1, idx));
-      videoRef.current.currentTime = clamped / data.fps;
+      videoRef.current.currentTime = (clamped + 0.15) / data.fps;
       setCurrentFrameIdx(clamped);
     },
     [data]
@@ -429,6 +476,9 @@ export default function App() {
       setData(updated);
       setCalibMsg(`Removed manual anchor at F${frameIdx}`);
       fetchClips(activeClipId);
+    } else {
+      const err = await res.json().catch(() => ({ detail: `Failed to remove anchor at F${frameIdx}` }));
+      setCalibMsg(err.detail || `Failed to remove anchor at F${frameIdx}`);
     }
   };
 
@@ -548,6 +598,97 @@ export default function App() {
     if (selectedTrackId === null || !currentFrame) return null;
     return currentFrame.players.find((p) => p.id === selectedTrackId) ?? null;
   }, [selectedTrackId, currentFrame]);
+
+  interface PlayerSpeedEntry {
+    trackId: number;
+    team: TeamKey;
+    jersey: string;
+    peakSpeed: number;
+    peakFrame: number;
+    avgSpeed: number;
+    frameCount: number;
+  }
+
+  const playerSpeedStats = useMemo<PlayerSpeedEntry[]>(() => {
+    if (!data) return [];
+    const byId = new Map<
+      number,
+      { team: TeamKey; peakSpeed: number; peakFrame: number; sumSpeed: number; frameCount: number }
+    >();
+    for (const f of data.frames) {
+      if (!f.valid) continue;
+      for (const p of f.players) {
+        if (p.role !== "player") continue;
+        const team = overrides.team_overrides[String(p.id)] ?? p.team;
+        const cur = byId.get(p.id);
+        if (!cur) {
+          byId.set(p.id, {
+            team,
+            peakSpeed: p.speed_kmh,
+            peakFrame: f.frame,
+            sumSpeed: p.speed_kmh,
+            frameCount: 1,
+          });
+        } else {
+          cur.team = team;
+          cur.sumSpeed += p.speed_kmh;
+          cur.frameCount += 1;
+          if (p.speed_kmh > cur.peakSpeed) {
+            cur.peakSpeed = p.speed_kmh;
+            cur.peakFrame = f.frame;
+          }
+        }
+      }
+    }
+    const list: PlayerSpeedEntry[] = [];
+    for (const [trackId, st] of byId.entries()) {
+      list.push({
+        trackId,
+        team: st.team,
+        jersey: overrides.jersey_numbers[String(trackId)] ?? "",
+        peakSpeed: Math.round(st.peakSpeed * 10) / 10,
+        peakFrame: st.peakFrame,
+        avgSpeed: Math.round((st.sumSpeed / Math.max(1, st.frameCount)) * 10) / 10,
+        frameCount: st.frameCount,
+      });
+    }
+    list.sort((a, b) => b.peakSpeed - a.peakSpeed);
+    return list;
+  }, [data, overrides]);
+
+  const peakHomeEntry = useMemo(
+    () => playerSpeedStats.find((s) => s.team === "home") ?? null,
+    [playerSpeedStats]
+  );
+  const peakAwayEntry = useMemo(
+    () => playerSpeedStats.find((s) => s.team === "away") ?? null,
+    [playerSpeedStats]
+  );
+
+  const filteredSpeedStats = useMemo(() => {
+    return playerSpeedStats.filter((s) => {
+      if (speedTeamFilter !== "all" && s.team !== speedTeamFilter) return false;
+      if (minSpeedFilter > 0 && s.peakSpeed < minSpeedFilter) return false;
+      return true;
+    });
+  }, [playerSpeedStats, speedTeamFilter, minSpeedFilter]);
+
+  const isolatedTrackIds = useMemo(() => {
+    if (!isolateSpeedFiltered) return null;
+    return new Set(filteredSpeedStats.map((s) => s.trackId));
+  }, [isolateSpeedFiltered, filteredSpeedStats]);
+
+  const jumpToPlayerPeak = useCallback(
+    (trackId: number, frameIdx: number) => {
+      videoRef.current?.pause();
+      setIsPlaying(false);
+      seekToFrame(frameIdx);
+      setSelectedTrackId(trackId);
+      setShowBoxes(true);
+      setShowSpeeds(true);
+    },
+    [seekToFrame]
+  );
 
   const videoUrl = activeClipId ? `/api/clips/${activeClipId}/video/source` : "";
 
@@ -715,8 +856,19 @@ export default function App() {
         </div>
       )}
 
-      {calibMsg && !calibrating && (
-        <div className="info-banner">
+      {calibMsg && (
+        <div
+          className="info-banner"
+          style={
+            calibrating
+              ? {
+                  background: "rgba(239, 68, 68, 0.14)",
+                  borderColor: "rgba(239, 68, 68, 0.45)",
+                  color: "#fecaca",
+                }
+              : undefined
+          }
+        >
           <span>{calibMsg}</span>
           <button className="btn btn-sm" onClick={() => setCalibMsg(null)}>
             <X size={12} />
@@ -801,6 +953,10 @@ export default function App() {
                   overrideH={previewH}
                   showIceGrid={showIceGrid}
                   showBoxes={showBoxes}
+                  showPuck={showPuck}
+                  showSpeeds={showSpeeds}
+                  selectedTrackId={selectedTrackId}
+                  highlightedTrackIds={isolatedTrackIds}
                   teamColors={teamColors}
                   overrides={overrides}
                   calibrating={calibrating}
@@ -1077,6 +1233,7 @@ export default function App() {
                   showRefs={showRefs}
                   showPuck={showPuck}
                   showCameraFov={showCameraFov}
+                  highlightedTrackIds={isolatedTrackIds}
                   overrideH={previewH}
                   drawTool={drawTool}
                   drawColor={drawColor}
@@ -1303,12 +1460,92 @@ export default function App() {
               <div className="stat-sub">Based on active skater centroid</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Peak Skater Speed</div>
-              <div className="stat-value">
-                {data.summary.max_speed_home_kmh} / {data.summary.max_speed_away_kmh} km/h
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  marginBottom: 4,
+                }}
+              >
+                <div className="stat-label" style={{ marginBottom: 0 }}>
+                  Peak Skater Speed
+                </div>
+                <button
+                  className={`btn btn-sm ${showSpeedFilter ? "active" : ""}`}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={() => setShowSpeedFilter((v) => !v)}
+                  title="Filter and inspect which player reached each peak speed"
+                >
+                  <Filter size={11} /> Filter
+                </button>
               </div>
-              <div className="stat-sub">
-                {homeName} vs. {awayName}
+              <div className="stat-value" style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  className="speed-jump-link"
+                  disabled={!peakHomeEntry}
+                  onClick={() =>
+                    peakHomeEntry && jumpToPlayerPeak(peakHomeEntry.trackId, peakHomeEntry.peakFrame)
+                  }
+                  title={
+                    peakHomeEntry
+                      ? `Jump to ${homeName} #${peakHomeEntry.jersey || peakHomeEntry.trackId} at F${peakHomeEntry.peakFrame}`
+                      : ""
+                  }
+                  style={{
+                    color:
+                      (peakHomeEntry?.peakSpeed ?? data.summary.max_speed_home_kmh) >= 40
+                        ? "#fb923c"
+                        : "inherit",
+                  }}
+                >
+                  {peakHomeEntry ? peakHomeEntry.peakSpeed : data.summary.max_speed_home_kmh}
+                </button>
+                <span style={{ color: "var(--muted)", fontWeight: 400 }}>/</span>
+                <button
+                  className="speed-jump-link"
+                  disabled={!peakAwayEntry}
+                  onClick={() =>
+                    peakAwayEntry && jumpToPlayerPeak(peakAwayEntry.trackId, peakAwayEntry.peakFrame)
+                  }
+                  title={
+                    peakAwayEntry
+                      ? `Jump to ${awayName} #${peakAwayEntry.jersey || peakAwayEntry.trackId} at F${peakAwayEntry.peakFrame}`
+                      : ""
+                  }
+                  style={{
+                    color:
+                      (peakAwayEntry?.peakSpeed ?? data.summary.max_speed_away_kmh) >= 40
+                        ? "#fb923c"
+                        : "inherit",
+                  }}
+                >
+                  {peakAwayEntry ? peakAwayEntry.peakSpeed : data.summary.max_speed_away_kmh}
+                </button>
+                <span style={{ fontSize: 13, fontWeight: 600, color: "var(--muted)" }}>km/h</span>
+              </div>
+              <div className="stat-sub" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {peakHomeEntry && (
+                  <span
+                    className="mono"
+                    style={{ fontSize: 11, cursor: "pointer" }}
+                    onClick={() => jumpToPlayerPeak(peakHomeEntry.trackId, peakHomeEntry.peakFrame)}
+                  >
+                    {homeName}: {peakHomeEntry.jersey ? `#${peakHomeEntry.jersey}` : `ID ${peakHomeEntry.trackId}`} (F
+                    {peakHomeEntry.peakFrame})
+                  </span>
+                )}
+                {peakAwayEntry && (
+                  <span
+                    className="mono"
+                    style={{ fontSize: 11, cursor: "pointer" }}
+                    onClick={() => jumpToPlayerPeak(peakAwayEntry.trackId, peakAwayEntry.peakFrame)}
+                  >
+                    · {awayName}: {peakAwayEntry.jersey ? `#${peakAwayEntry.jersey}` : `ID ${peakAwayEntry.trackId}`} (F
+                    {peakAwayEntry.peakFrame})
+                  </span>
+                )}
               </div>
             </div>
             <div className="stat-card">
@@ -1319,6 +1556,140 @@ export default function App() {
               </div>
             </div>
           </section>
+
+          {showSpeedFilter && (
+            <section className="speed-filter-panel">
+              <div className="speed-filter-header">
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <strong>Skater Peak Speed Breakdown ({filteredSpeedStats.length} players)</strong>
+                  <div className="btn-group">
+                    {(["all", "home", "away"] as const).map((tm) => (
+                      <button
+                        key={tm}
+                        className={`btn btn-sm ${speedTeamFilter === tm ? "active" : ""}`}
+                        onClick={() => setSpeedTeamFilter(tm)}
+                      >
+                        {tm === "all" ? "All Teams" : tm === "home" ? homeName : awayName}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="btn-group">
+                    {[0, 25, 30, 35, 40].map((thr) => (
+                      <button
+                        key={thr}
+                        className={`btn btn-sm ${minSpeedFilter === thr ? "active" : ""}`}
+                        onClick={() => setMinSpeedFilter(thr)}
+                      >
+                        {thr === 0 ? "All Speeds" : `≥ ${thr} km/h`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="btn-group">
+                  <button
+                    className={`btn btn-sm ${isolateSpeedFiltered ? "active" : ""}`}
+                    onClick={() => setIsolateSpeedFiltered((v) => !v)}
+                    title="Dim non-matching skaters on both the video and 2D rink"
+                  >
+                    <Eye size={13} /> Isolate Matching on Video & Rink
+                  </button>
+                  {selectedTrackId !== null && (
+                    <button className="btn btn-sm" onClick={() => setSelectedTrackId(null)}>
+                      Clear Selection
+                    </button>
+                  )}
+                  <button className="btn btn-sm" onClick={() => setShowSpeedFilter(false)}>
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+
+              {filteredSpeedStats.length === 0 ? (
+                <div className="mono" style={{ padding: "8px 0" }}>
+                  No skaters match ≥ {minSpeedFilter} km/h for this filter.
+                </div>
+              ) : (
+                <div className="speed-table-wrap">
+                  <table className="speed-table">
+                    <thead>
+                      <tr>
+                        <th>Player Track</th>
+                        <th>Team</th>
+                        <th>Peak Speed</th>
+                        <th>Peak Frame</th>
+                        <th>Avg Speed</th>
+                        <th>Frames</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredSpeedStats.map((row) => {
+                        const isSel = selectedTrackId === row.trackId;
+                        const tCol = teamColors[row.team] || "#94a3b8";
+                        const isSpike = row.peakSpeed >= 40;
+                        return (
+                          <tr
+                            key={row.trackId}
+                            className={isSel ? "selected-row" : ""}
+                            onClick={() => jumpToPlayerPeak(row.trackId, row.peakFrame)}
+                          >
+                            <td className="mono">
+                              <strong>ID {row.trackId}</strong>
+                              {row.jersey && <span style={{ marginLeft: 6 }}>#{row.jersey}</span>}
+                            </td>
+                            <td>
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                <span
+                                  style={{
+                                    width: 9,
+                                    height: 9,
+                                    borderRadius: "50%",
+                                    background: tCol,
+                                    border: "1px solid rgba(255,255,255,0.3)",
+                                    display: "inline-block",
+                                  }}
+                                />
+                                {row.team === "home" ? homeName : row.team === "away" ? awayName : row.team}
+                              </span>
+                            </td>
+                            <td className="mono">
+                              <span
+                                style={{
+                                  fontWeight: 700,
+                                  color: isSpike ? "#fb923c" : "#e2e8f0",
+                                }}
+                              >
+                                {row.peakSpeed} km/h
+                              </span>
+                              {isSpike && (
+                                <span className="pill warn" style={{ marginLeft: 6, padding: "1px 6px" }}>
+                                  spike?
+                                </span>
+                              )}
+                            </td>
+                            <td className="mono">F{row.peakFrame}</td>
+                            <td className="mono">{row.avgSpeed} km/h</td>
+                            <td className="mono">{row.frameCount}</td>
+                            <td style={{ textAlign: "right" }}>
+                              <button
+                                className={`btn btn-sm ${isSel ? "btn-primary" : ""}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  jumpToPlayerPeak(row.trackId, row.peakFrame);
+                                }}
+                              >
+                                Jump to Peak
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )}
         </>
       )}
     </div>

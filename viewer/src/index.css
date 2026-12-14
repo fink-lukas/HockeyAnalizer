@@ -515,4 +515,86 @@ input {
   border: 1px solid rgba(56, 189, 248, 0.28);
 }
 
+.speed-jump-link {
+  background: transparent;
+  border: none;
+  padding: 0 2px;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border-bottom: 1px dashed rgba(148, 163, 184, 0.55);
+}
+
+.speed-jump-link:hover:not(:disabled) {
+  color: var(--accent) !important;
+  border-bottom-color: var(--accent);
+}
+
+.speed-jump-link:disabled {
+  cursor: default;
+  border-bottom: none;
+}
+
+.speed-filter-panel {
+  margin: 0 20px 20px 20px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.speed-filter-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.speed-table-wrap {
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.speed-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.speed-table th {
+  position: sticky;
+  top: 0;
+  background: var(--panel-alt);
+  text-align: left;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.speed-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.speed-table tbody tr {
+  cursor: pointer;
+}
+
+.speed-table tbody tr:hover {
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.speed-table tbody tr.selected-row {
+  background: rgba(56, 189, 248, 0.16);
+}
+
 

@@ -427,31 +427,56 @@ def localize_video_against_arena(
     stride: int = 6,
     spec: RinkSpec = IIHF_RINK,
 ) -> list[FrameHomography]:
-    """Localize every `stride`-th frame of a video against an Arena Profile (fast: ~2-5s per 30s clip).
+    """Localize every `stride`-th frame of a video against an Arena Profile (thread-pooled RootSIFT).
 
     Intermediate frames between stride anchors are then filled with sub-pixel precision by our
     static-ad optical-flow camera stabilizer (eliminating drift across 60-minute games!).
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     out = [
         FrameHomography(f, False, -1, None, None, 999.0, 0, 0) for f in range(total_frames)
     ]
     if not views:
         return out
 
-    cap = cv2.VideoCapture(str(video_path))
-    f_idx = 0
-    while f_idx < total_frames:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if f_idx % stride == 0:
-            out[f_idx] = localize_frame_against_arena(
-                f_idx,
-                frame,
+    def _run_chunk(batch: list[tuple[int, np.ndarray]]) -> list[FrameHomography]:
+        return [
+            localize_frame_against_arena(
+                fi,
+                fr,
                 views,
-                player_boxes=player_boxes_by_frame.get(f_idx),
+                player_boxes=player_boxes_by_frame.get(fi),
                 spec=spec,
             )
-        f_idx += 1
+            for fi, fr in batch
+        ]
+
+    cap = cv2.VideoCapture(str(video_path))
+    f_idx = 0
+    chunk: list[tuple[int, np.ndarray]] = []
+    BATCH_FRAMES = 24
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = []
+        while f_idx < total_frames:
+            ok = cap.grab()
+            if not ok:
+                break
+            if f_idx % stride == 0:
+                ok2, frame = cap.retrieve()
+                if ok2:
+                    chunk.append((f_idx, frame))
+                    if len(chunk) >= BATCH_FRAMES:
+                        futures.append(pool.submit(_run_chunk, chunk))
+                        chunk = []
+                        if len(futures) >= 4:
+                            for res in futures.pop(0).result():
+                                out[res.frame_idx] = res
+            f_idx += 1
+        if chunk:
+            futures.append(pool.submit(_run_chunk, chunk))
+        for fut in futures:
+            for res in fut.result():
+                out[res.frame_idx] = res
     cap.release()
     return out

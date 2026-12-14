@@ -17,6 +17,9 @@ export interface PuckFrame {
   conf: number;
   interpolated: boolean;
   speed_kmh: number;
+  mode?: "carry" | "flight" | "goal";
+  carrier_id?: number | null;
+  bbox?: [number, number, number, number] | null;
 }
 
 export interface FrameHealth {

@@ -19,6 +19,10 @@ interface VideoOverlayCanvasProps {
   overrideH?: number[] | null;
   showIceGrid: boolean;
   showBoxes: boolean;
+  showPuck: boolean;
+  showSpeeds?: boolean;
+  selectedTrackId?: number | null;
+  highlightedTrackIds?: Set<number> | null;
   teamColors: Record<TeamKey, string>;
   overrides: ClipOverrides;
   calibrating: boolean;
@@ -52,6 +56,10 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
   overrideH,
   showIceGrid,
   showBoxes,
+  showPuck,
+  showSpeeds = false,
+  selectedTrackId = null,
+  highlightedTrackIds = null,
   teamColors,
   overrides,
   calibrating,
@@ -298,20 +306,168 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
         const [x1, y1, x2, y2] = p.bbox;
         const team = overrides.team_overrides[String(p.id)] ?? p.team;
         const col = teamColors[team] || "#94a3b8";
+        const isSelected = selectedTrackId === p.id;
+        const isDimmed = Boolean(
+          highlightedTrackIds && p.role === "player" && !highlightedTrackIds.has(p.id) && !isSelected
+        );
+
+        ctx.save();
+        if (isDimmed) ctx.globalAlpha = 0.2;
+
+        if (isSelected) {
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 3.2;
+          ctx.strokeRect(x1 * sx - 2, y1 * sy - 2, (x2 - x1) * sx + 4, (y2 - y1) * sy + 4);
+        }
+
         ctx.strokeStyle = col;
-        ctx.lineWidth = 1.8;
+        ctx.lineWidth = isSelected ? 2 : 1.8;
         ctx.strokeRect(x1 * sx, y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy);
 
         const jersey = overrides.jersey_numbers[String(p.id)];
-        if (jersey || p.role === "goaltender" || p.role === "referee") {
-          const tag = jersey ? `#${jersey}` : p.role === "goaltender" ? "G" : "REF";
-          ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
-          ctx.fillRect(x1 * sx, Math.max(0, y1 * sy - 15), 32, 14);
-          ctx.fillStyle = col;
+        const baseTag = jersey
+          ? `#${jersey}`
+          : p.role === "goaltender"
+          ? "G"
+          : p.role === "referee"
+          ? "REF"
+          : isSelected || (showSpeeds && p.role === "player")
+          ? `ID ${p.id}`
+          : "";
+        const showSpd = (showSpeeds || isSelected) && p.role === "player" && (isSelected || p.speed_kmh >= 2.0);
+        if (baseTag || showSpd) {
+          const tag = showSpd
+            ? baseTag
+              ? `${baseTag} · ${Math.round(p.speed_kmh)} km/h`
+              : `${Math.round(p.speed_kmh)} km/h`
+            : baseTag;
           ctx.font = "700 10px ui-monospace, monospace";
-          ctx.fillText(tag, x1 * sx + 3, Math.max(10, y1 * sy - 5));
+          const tw = Math.max(26, ctx.measureText(tag).width + 8);
+          const ty = Math.max(0, y1 * sy - 16);
+          ctx.fillStyle = isSelected ? "rgba(14, 116, 144, 0.92)" : "rgba(15, 23, 42, 0.82)";
+          ctx.fillRect(x1 * sx, ty, tw, 15);
+          ctx.fillStyle = isSelected ? "#e0f2fe" : col;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(tag, x1 * sx + 4, ty + 8);
+        }
+        ctx.restore();
+      }
+    }
+
+    // 2b. Live Puck Boundary Box + Detection Status Pill
+    if (showPuck && !calibrating && frame) {
+      const pk = frame.puck;
+      const isGoal = pk?.mode === "goal";
+      const isDetected = Boolean(pk && !pk.interpolated && !isGoal);
+
+      if (isDetected && pk) {
+        let bx = 0;
+        let by = 0;
+        let bw = 0;
+        let bh = 0;
+        let hasBox = false;
+
+        if (pk.bbox && pk.bbox.length === 4) {
+          const [x1, y1, x2, y2] = pk.bbox;
+          const cx = ((x1 + x2) * 0.5) * sx;
+          const cy = ((y1 + y2) * 0.5) * sy;
+          bw = Math.max(22, (x2 - x1) * sx + 10);
+          bh = Math.max(22, (y2 - y1) * sy + 10);
+          bx = cx - bw * 0.5;
+          by = cy - bh * 0.5;
+          hasBox = true;
+        } else if (activeH && activeH.length === 9) {
+          const proj = projectPt(activeH, pk.x, pk.y);
+          if (proj) {
+            bw = 22;
+            bh = 22;
+            bx = proj[0] * sx - bw * 0.5;
+            by = proj[1] * sy - bh * 0.5;
+            hasBox = true;
+          }
+        }
+
+        if (hasBox) {
+          ctx.save();
+          // Subtle dark outer halo so orange box pops on both bright ice & dark boards
+          ctx.strokeStyle = "rgba(2, 6, 23, 0.85)";
+          ctx.lineWidth = 4.2;
+          ctx.strokeRect(bx, by, bw, bh);
+
+          // High-visibility bright orange boundary over detected puck
+          ctx.strokeStyle = "#f97316";
+          ctx.lineWidth = 2.2;
+          ctx.strokeRect(bx, by, bw, bh);
+
+          // Corner bracket accents for instant readability
+          const label = `PUCK ${Math.round((pk.conf || 0) * 100)}%`;
+          ctx.font = "700 10px ui-monospace, monospace";
+          const tw = ctx.measureText(label).width + 8;
+          const ly = Math.max(2, by - 16);
+          ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+          ctx.fillRect(bx, ly, tw, 14);
+          ctx.fillStyle = "#fb923c";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, bx + 4, ly + 7.5);
+          ctx.restore();
         }
       }
+
+      // Top-left Puck Detection Status Pill
+      let pillText = "PUCK NOT DETECTED";
+      let dotColor = "#ef4444";
+      let borderColor = "rgba(239, 68, 68, 0.75)";
+      let textColor = "#fecaca";
+
+      if (isGoal) {
+        pillText = "PUCK IN NET (GOAL)";
+        dotColor = "#22c55e";
+        borderColor = "rgba(34, 197, 94, 0.8)";
+        textColor = "#bbf7d0";
+      } else if (isDetected && pk) {
+        const modeTag = pk.mode === "carry" ? "CARRY" : "FLIGHT";
+        pillText = `PUCK DETECTED · ${modeTag} (${Math.round((pk.conf || 0) * 100)}%)`;
+        dotColor = "#22c55e";
+        borderColor = "rgba(34, 197, 94, 0.8)";
+        textColor = "#dcfce7";
+      } else if (pk && pk.interpolated) {
+        const estTag = pk.mode === "carry" ? "ESTIMATED CARRY" : "INTERPOLATED";
+        pillText = `PUCK NOT DETECTED · ${estTag}`;
+        dotColor = "#f59e0b";
+        borderColor = "rgba(245, 158, 11, 0.8)";
+        textColor = "#fef3c7";
+      }
+
+      ctx.save();
+      ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const textW = ctx.measureText(pillText).width;
+      const padX = 10;
+      const dotR = 4;
+      const pillW = padX * 2 + dotR * 2 + 7 + textW;
+      const pillH = 24;
+      const px = 10;
+      const py = 10;
+
+      ctx.fillStyle = "rgba(10, 15, 28, 0.84)";
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(px, py, pillW, pillH, 6);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = dotColor;
+      ctx.beginPath();
+      ctx.arc(px + padX + dotR, py + pillH * 0.5, dotR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = textColor;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(pillText, px + padX + dotR * 2 + 7, py + pillH * 0.5 + 0.5);
+      ctx.restore();
     }
 
     // 3. Manual Calibration Drawn Rink Lines + Draggable Pins
@@ -446,6 +602,10 @@ export const VideoOverlayCanvas: React.FC<VideoOverlayCanvasProps> = ({
     overrideH,
     showIceGrid,
     showBoxes,
+    showPuck,
+    showSpeeds,
+    selectedTrackId,
+    highlightedTrackIds,
     teamColors,
     overrides,
     calibrating,

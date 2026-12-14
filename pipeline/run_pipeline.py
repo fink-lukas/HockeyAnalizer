@@ -39,7 +39,7 @@ def _normalize_role(class_name: str) -> str | None:
 
 
 def _ensure_browser_mp4(src_video: Path, dst_video: Path, overwrite: bool = False) -> None:
-    """Create a browser-friendly H.264 MP4 copy (faststart) so HTML5 <video> scrubs smoothly."""
+    """Create a browser-friendly, zero-PTS, short-GOP H.264 MP4 copy so HTML5 <video> scrubs & plays frame-accurately."""
     if not overwrite and dst_video.exists() and dst_video.stat().st_size > 1024:
         return
     cmd = [
@@ -47,12 +47,24 @@ def _ensure_browser_mp4(src_video: Path, dst_video: Path, overwrite: bool = Fals
         "-y",
         "-i",
         str(src_video),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        "setpts=PTS-STARTPTS",
         "-c:v",
         "libx264",
         "-preset",
         "veryfast",
         "-crf",
-        "22",
+        "21",
+        "-g",
+        "12",
+        "-keyint_min",
+        "12",
+        "-bf",
+        "0",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -94,8 +106,10 @@ def run_pipeline(
     rink_pt, det_pt = ensure_models()
     device = get_device()
 
-    rink_model = YOLO(str(rink_pt))
+    rink_model = YOLO(str(rink_pt)) if not arena_id else None
     tracker_model = YOLO(str(det_pt))
+    use_fp16 = device.startswith("cuda")
+    yolo_extra = {"quantize": "fp16"} if use_fp16 else {}
     track_class_ids = [
         int(cid)
         for cid, cname in tracker_model.names.items()
@@ -127,6 +141,7 @@ def run_pipeline(
     prev_small_gray = None
     f_idx = 0
     cut_epoch = 0
+    report_every = max(50, min(500, (total_frames // 40) if total_frames > 0 else 200))
 
     while True:
         ok, frame = cap.read()
@@ -135,17 +150,29 @@ def run_pipeline(
 
         small_gray = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2GRAY).astype(np.float32)
         if prev_small_gray is not None and float(np.mean(np.abs(small_gray - prev_small_gray))) > 24.0:
-            tracker_model = YOLO(str(det_pt))
+            # Reset BoT-SORT in memory on hard camera cuts instead of reloading weights from disk
+            pred = getattr(tracker_model, "predictor", None)
+            trks = getattr(pred, "trackers", None) if pred is not None else None
+            if trks:
+                for trk in trks:
+                    trk.reset()
+            else:
+                tracker_model = YOLO(str(det_pt))
             cut_epoch += 1
         prev_small_gray = small_gray
 
-        rink_res = rink_model.predict(frame, conf=kp_conf, device=device, verbose=False)[0]
-        kps_xyc = None
-        if rink_res.keypoints is not None and len(rink_res.keypoints.data) > 0:
-            kps_xyc = rink_res.keypoints.data[0].detach().cpu().numpy()
-        raw_homographies.append(
-            estimate_frame_homography(f_idx, kps_xyc, img_w, img_h, conf_thresh=kp_conf, spec=IIHF_RINK)
-        )
+        if rink_model is not None:
+            rink_res = rink_model.predict(frame, conf=kp_conf, device=device, verbose=False, **yolo_extra)[0]
+            kps_xyc = None
+            if rink_res.keypoints is not None and len(rink_res.keypoints.data) > 0:
+                kps_xyc = rink_res.keypoints.data[0].detach().cpu().numpy()
+            raw_homographies.append(
+                estimate_frame_homography(f_idx, kps_xyc, img_w, img_h, conf_thresh=kp_conf, spec=IIHF_RINK)
+            )
+        else:
+            raw_homographies.append(
+                FrameHomography(f_idx, False, -1, None, None, 999.0, 0, 0, raw_keypoints=[])
+            )
 
         det_res = tracker_model.track(
             frame,
@@ -156,6 +183,7 @@ def run_pipeline(
             iou=0.5,
             device=device,
             verbose=False,
+            **yolo_extra,
         )[0]
 
         if det_res.boxes is not None and len(det_res.boxes) > 0:
@@ -193,7 +221,7 @@ def run_pipeline(
                                 raw_jersey_samples[epoch_tid].append(sample)
 
         f_idx += 1
-        if total_frames > 0 and f_idx % 50 == 0:
+        if total_frames > 0 and f_idx % report_every == 0:
             _report("detect", 8.0 + 52.0 * (f_idx / total_frames), f"Frame {f_idx}/{total_frames}")
     cap.release()
     actual_frames = len(raw_homographies)
@@ -232,9 +260,14 @@ def run_pipeline(
 
         views = load_arena_views(arena_id)
         if views:
-            _report("arena", 88.0, f"Localizing against Arena Visual Memory '{arena_id}' ({len(views)} views)")
+            arena_stride = 12 if actual_frames > 4000 else 6
+            _report(
+                "arena",
+                88.0,
+                f"Localizing against Arena Visual Memory '{arena_id}' ({len(views)} views, stride={arena_stride})",
+            )
             arena_homs = localize_video_against_arena(
-                out_dir / "source.mp4", views, cache["player_boxes_by_frame"], actual_frames, stride=6
+                out_dir / "source.mp4", views, cache["player_boxes_by_frame"], actual_frames, stride=arena_stride
             )
             cache["arena_homographies"] = arena_homs
             cache["arena_id"] = arena_id
