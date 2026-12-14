@@ -672,6 +672,16 @@ def _match_ad_landmarks_on_frame(
         ad_img = _decode_ref_jpg(ad.patch_jpg)
         if ad_img is None:
             continue
+        if ad_img.shape[0] < 80 or ad_img.shape[1] < 80:
+            ad_img = cv2.copyMakeBorder(
+                ad_img,
+                0,
+                max(0, 80 - ad_img.shape[0]),
+                0,
+                max(0, 80 - ad_img.shape[1]),
+                cv2.BORDER_CONSTANT,
+                value=(128, 128, 128),
+            )
         qx0, qy0 = 0, 0
         q_crop = frame_bgr[: int(img_h * 0.72), :]
         if hint_H_r2i is not None:
@@ -682,18 +692,25 @@ def _match_ad_landmarks_on_frame(
             )
             c_rk = project_points(ad.H_patch_to_rink, c_patch)
             c_q = project_points(hint_H_r2i, c_rk)
-            if np.all(np.isfinite(c_q)):
-                pad_x = max(140.0, float(np.ptp(c_q[:, 0])) * 0.65)
-                pad_y = max(90.0, float(np.ptp(c_q[:, 1])) * 0.65)
-                qx0 = max(0, int(c_q[:, 0].min() - pad_x))
-                qy0 = max(0, int(c_q[:, 1].min() - pad_y))
-                qx1 = min(img_w, int(c_q[:, 0].max() + pad_x))
-                qy1 = min(img_h, int(c_q[:, 1].max() + pad_y))
-                if qx1 - qx0 >= 64 and qy1 - qy0 >= 48:
-                    q_crop = frame_bgr[qy0:qy1, qx0:qx1]
+            if not np.all(np.isfinite(c_q)):
+                continue
+            pad_x = max(140.0, float(np.ptp(c_q[:, 0])) * 0.65)
+            pad_y = max(90.0, float(np.ptp(c_q[:, 1])) * 0.65)
+            qx0 = max(0, int(c_q[:, 0].min() - pad_x))
+            qy0 = max(0, int(c_q[:, 1].min() - pad_y))
+            qx1 = min(img_w, int(c_q[:, 0].max() + pad_x))
+            qy1 = min(img_h, int(c_q[:, 1].max() + pad_y))
+            if qx1 - qx0 < 96 or qy1 - qy0 < 96:
+                continue
+            q_crop = frame_bgr[qy0:qy1, qx0:qx1]
 
-        # Scale-normalize ad patch roughly to query crop size if huge discrepancy
-        mk_ad, mk_q_local = xfeat.match_xfeat_star(ad_img, q_crop, top_k=1200)
+        if q_crop.shape[0] < 96 or q_crop.shape[1] < 96:
+            continue
+
+        try:
+            mk_ad, mk_q_local = xfeat.match_xfeat_star(ad_img, q_crop, top_k=1200)
+        except Exception:
+            continue
         if len(mk_ad) < 12:
             continue
         mk_q = mk_q_local.copy()
