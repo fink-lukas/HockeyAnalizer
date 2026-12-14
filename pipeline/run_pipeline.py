@@ -39,10 +39,47 @@ def _normalize_role(class_name: str) -> str | None:
 
 
 def _ensure_browser_mp4(src_video: Path, dst_video: Path, overwrite: bool = False) -> None:
-    """Create a browser-friendly, zero-PTS, short-GOP H.264 MP4 copy so HTML5 <video> scrubs & plays frame-accurately."""
+    """Create a browser-friendly, zero-PTS, short-GOP H.264 MP4 copy (using NVENC when available)."""
     if not overwrite and dst_video.exists() and dst_video.stat().st_size > 1024:
         return
-    cmd = [
+    common_tail = [
+        "-g",
+        "12",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        str(dst_video),
+    ]
+    nvenc_cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src_video),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        "setpts=PTS-STARTPTS",
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p4",
+        "-cq",
+        "22",
+        *common_tail,
+    ]
+    res = subprocess.run(nvenc_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode == 0 and dst_video.exists() and dst_video.stat().st_size > 1024:
+        return
+    cpu_cmd = [
         "ffmpeg",
         "-y",
         "-i",
@@ -59,23 +96,11 @@ def _ensure_browser_mp4(src_video: Path, dst_video: Path, overwrite: bool = Fals
         "veryfast",
         "-crf",
         "21",
-        "-g",
-        "12",
         "-keyint_min",
         "12",
-        "-bf",
-        "0",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        str(dst_video),
+        *common_tail,
     ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(cpu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if res.returncode != 0:
         shutil.copy2(src_video, dst_video)
 
@@ -130,8 +155,19 @@ def run_pipeline(
 
     _report("video", 5.0, f"{video_path.name} ({img_w}x{img_h} @ {fps:.2f} fps, {total_frames} frames)")
 
-    # --- Pass 1: Joint Detection/Tracking (BoT-SORT) + Rink Keypoint Detection ---
-    _report("detect", 8.0, "Running player/puck tracking and 56-keypoint rink detection")
+    # --- Pass 1: Batched GPU Detection + BoT-SORT Tracking (+ 56-kp Rink Keypoints when no arena) ---
+    _report("detect", 8.0, "Running batched GPU player/puck detection & BoT-SORT tracking")
+    from types import SimpleNamespace
+    import yaml
+    from ultralytics.trackers.bot_sort import BOTSORT
+    from ultralytics.utils import ROOT as ULTRALYTICS_ROOT
+
+    bot_cfg = yaml.safe_load((ULTRALYTICS_ROOT / "cfg/trackers/botsort.yaml").read_text())
+    bot_cfg["frame_rate"] = max(1, int(round(fps)))
+    # Skip BoT-SORT's redundant CPU sparseOptFlow GMC (5x faster; Pass 2 + DINOv2 2D stitching handle camera motion)
+    bot_cfg["gmc_method"] = "none"
+    tracker = BOTSORT(SimpleNamespace(**bot_cfg))
+
     raw_homographies: list[FrameHomography] = []
     raw_dets_by_frame: dict[int, list[dict]] = defaultdict(list)
     player_boxes_by_frame: dict[int, list[list[float]]] = defaultdict(list)
@@ -142,87 +178,118 @@ def run_pipeline(
     f_idx = 0
     cut_epoch = 0
     report_every = max(50, min(500, (total_frames // 40) if total_frames > 0 else 200))
+    BATCH_SIZE = 16
 
-    while True:
-        ok, frame = cap.read()
-        if not ok or (max_frames is not None and f_idx >= max_frames):
-            break
-
-        small_gray = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2GRAY).astype(np.float32)
-        if prev_small_gray is not None and float(np.mean(np.abs(small_gray - prev_small_gray))) > 24.0:
-            # Reset BoT-SORT in memory on hard camera cuts instead of reloading weights from disk
-            pred = getattr(tracker_model, "predictor", None)
-            trks = getattr(pred, "trackers", None) if pred is not None else None
-            if trks:
-                for trk in trks:
-                    trk.reset()
-            else:
-                tracker_model = YOLO(str(det_pt))
-            cut_epoch += 1
-        prev_small_gray = small_gray
-
+    def _process_batch(batch_imgs: list[np.ndarray], batch_fidxs: list[int]) -> None:
+        nonlocal prev_small_gray, cut_epoch
+        if not batch_imgs:
+            return
         if rink_model is not None:
-            rink_res = rink_model.predict(frame, conf=kp_conf, device=device, verbose=False, **yolo_extra)[0]
-            kps_xyc = None
-            if rink_res.keypoints is not None and len(rink_res.keypoints.data) > 0:
-                kps_xyc = rink_res.keypoints.data[0].detach().cpu().numpy()
-            raw_homographies.append(
-                estimate_frame_homography(f_idx, kps_xyc, img_w, img_h, conf_thresh=kp_conf, spec=IIHF_RINK)
+            rink_preds = rink_model.predict(
+                batch_imgs, conf=kp_conf, device=device, verbose=False, **yolo_extra
             )
         else:
-            raw_homographies.append(
-                FrameHomography(f_idx, False, -1, None, None, 999.0, 0, 0, raw_keypoints=[])
-            )
+            rink_preds = [None] * len(batch_imgs)
 
-        det_res = tracker_model.track(
-            frame,
-            persist=True,
-            tracker="botsort.yaml",
+        det_preds = tracker_model.predict(
+            batch_imgs,
             classes=track_class_ids,
             conf=det_conf,
             iou=0.5,
             device=device,
             verbose=False,
             **yolo_extra,
-        )[0]
+        )
 
-        if det_res.boxes is not None and len(det_res.boxes) > 0:
-            xyxy = det_res.boxes.xyxy.detach().cpu().numpy()
-            confs = det_res.boxes.conf.detach().cpu().numpy()
-            clss = det_res.boxes.cls.detach().cpu().numpy().astype(int)
-            ids = (
-                det_res.boxes.id.detach().cpu().numpy().astype(int)
-                if det_res.boxes.id is not None
-                else np.arange(len(xyxy)) + 100000 + f_idx * 50
-            )
-            names = det_res.names
+        for frame, fi, rink_res, det_res in zip(batch_imgs, batch_fidxs, rink_preds, det_preds):
+            small_gray = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+            if prev_small_gray is not None and float(np.mean(np.abs(small_gray - prev_small_gray))) > 24.0:
+                tracker.reset()
+                cut_epoch += 1
+            prev_small_gray = small_gray
 
-            for box, conf, cls_id, tid in zip(xyxy, confs, clss, ids):
-                role = _normalize_role(str(names.get(int(cls_id), "")))
-                if role is None:
-                    continue
-                bbox = [float(v) for v in box]
-                epoch_tid = int(cut_epoch * 10000 + int(tid))
-                raw_dets_by_frame[f_idx].append(
-                    {
-                        "frame_idx": f_idx,
-                        "raw_track_id": epoch_tid,
-                        "role": role,
-                        "bbox": bbox,
-                        "conf": float(conf),
-                    }
+            if rink_res is not None:
+                kps_xyc = None
+                if rink_res.keypoints is not None and len(rink_res.keypoints.data) > 0:
+                    kps_xyc = rink_res.keypoints.data[0].detach().cpu().numpy()
+                raw_homographies.append(
+                    estimate_frame_homography(fi, kps_xyc, img_w, img_h, conf_thresh=kp_conf, spec=IIHF_RINK)
                 )
-                if role != "puck":
-                    player_boxes_by_frame[f_idx].append(bbox)
-                    if role in ("player", "goaltender") and len(raw_jersey_samples[epoch_tid]) < 16:
-                        if float(conf) >= 0.45 and (f_idx % 3 == 0 or len(raw_jersey_samples[epoch_tid]) < 4):
-                            sample = extract_jersey_feature(frame, bbox)
-                            if sample is not None:
-                                raw_jersey_samples[epoch_tid].append(sample)
+            else:
+                raw_homographies.append(
+                    FrameHomography(fi, False, -1, None, None, 999.0, 0, 0, raw_keypoints=[])
+                )
 
+            boxes_cpu = det_res.boxes.cpu() if det_res.boxes is not None else None
+            names = det_res.names
+            if boxes_cpu is not None and len(boxes_cpu) > 0:
+                tracked = tracker.update(boxes_cpu, frame)
+                # tracked rows: [x1, y1, x2, y2, track_id, conf, cls, orig_idx]
+                used_orig = set()
+                for row in tracked:
+                    x1, y1, x2, y2, tid, conf, cls_id = row[:7]
+                    if len(row) >= 8:
+                        used_orig.add(int(row[7]))
+                    role = _normalize_role(str(names.get(int(cls_id), "")))
+                    if role is None:
+                        continue
+                    bbox = [float(x1), float(y1), float(x2), float(y2)]
+                    epoch_tid = int(cut_epoch * 100000 + int(tid))
+                    raw_dets_by_frame[fi].append(
+                        {
+                            "frame_idx": fi,
+                            "raw_track_id": epoch_tid,
+                            "role": role,
+                            "bbox": bbox,
+                            "conf": float(conf),
+                        }
+                    )
+                    if role != "puck":
+                        player_boxes_by_frame[fi].append(bbox)
+                        if role in ("player", "goaltender") and len(raw_jersey_samples[epoch_tid]) < 16:
+                            if float(conf) >= 0.45 and (fi % 3 == 0 or len(raw_jersey_samples[epoch_tid]) < 4):
+                                sample = extract_jersey_feature(frame, bbox)
+                                if sample is not None:
+                                    raw_jersey_samples[epoch_tid].append(sample)
+
+                # Also keep un-tracked puck detections (pucks don't need BoT-SORT persistence)
+                xyxy_all = boxes_cpu.xyxy.numpy()
+                confs_all = boxes_cpu.conf.numpy()
+                clss_all = boxes_cpu.cls.numpy().astype(int)
+                for oi, (bx, cf, cid) in enumerate(zip(xyxy_all, confs_all, clss_all)):
+                    if oi in used_orig:
+                        continue
+                    role = _normalize_role(str(names.get(int(cid), "")))
+                    if role == "puck":
+                        raw_dets_by_frame[fi].append(
+                            {
+                                "frame_idx": fi,
+                                "raw_track_id": int(cut_epoch * 100000 + 90000 + oi),
+                                "role": "puck",
+                                "bbox": [float(v) for v in bx],
+                                "conf": float(cf),
+                            }
+                        )
+            else:
+                tracker.update(boxes_cpu, frame)
+
+    batch_imgs: list[np.ndarray] = []
+    batch_fidxs: list[int] = []
+    while True:
+        ok, frame = cap.read()
+        if not ok or (max_frames is not None and f_idx >= max_frames):
+            break
+        batch_imgs.append(frame)
+        batch_fidxs.append(f_idx)
         f_idx += 1
-        if total_frames > 0 and f_idx % report_every == 0:
-            _report("detect", 8.0 + 52.0 * (f_idx / total_frames), f"Frame {f_idx}/{total_frames}")
+        if len(batch_imgs) >= BATCH_SIZE:
+            _process_batch(batch_imgs, batch_fidxs)
+            batch_imgs.clear()
+            batch_fidxs.clear()
+            if total_frames > 0 and (f_idx % report_every) < BATCH_SIZE:
+                _report("detect", 8.0 + 52.0 * (f_idx / total_frames), f"Frame {f_idx}/{total_frames}")
+    if batch_imgs:
+        _process_batch(batch_imgs, batch_fidxs)
     cap.release()
     actual_frames = len(raw_homographies)
 

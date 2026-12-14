@@ -121,6 +121,7 @@ def detect_puck_candidates_for_clip(
     yolo_batch_imgs: list[np.ndarray] = []
     yolo_batch_fidxs: list[int] = []
     YOLO_BATCH = 16
+    eff_imgsz = min(yolo_imgsz, 960) if len(valid_set) > 4000 else yolo_imgsz
     yolo_extra = {"quantize": "fp16"} if device.startswith("cuda") else {}
 
     def _flush_yolo():
@@ -128,7 +129,7 @@ def detect_puck_candidates_for_clip(
             return
         results = yolo_model.predict(
             yolo_batch_imgs,
-            imgsz=yolo_imgsz,
+            imgsz=eff_imgsz,
             conf=yolo_conf,
             classes=[puck_cid],
             device=device,
@@ -282,14 +283,18 @@ def detect_puck_candidates_for_clip(
         motion_cands.sort(key=lambda c: c["conf"], reverse=True)
         candidates_by_frame[t].extend(motion_cands[:8])
 
+    prev_yolo_gray: np.ndarray | None = None
+    prev_yolo_fi: int | None = None
+    dup_yolo_links: list[tuple[int, int]] = []
+
     f_idx = 0
     while f_idx < n_frames:
         ok, frame = cap.read()
         if not ok:
             break
-        # Keep gray buffer for frames adjacent to any valid calibrated frame
-        if f_idx in valid_set or (f_idx - 1) in valid_set or (f_idx + 1) in valid_set:
-            g_small = cv2.cvtColor(cv2.resize(frame, (sw, sh)), cv2.COLOR_BGR2GRAY)
+        need_gray = f_idx in valid_set or (f_idx - 1) in valid_set or (f_idx + 1) in valid_set
+        g_small = cv2.cvtColor(cv2.resize(frame, (sw, sh)), cv2.COLOR_BGR2GRAY) if need_gray else None
+        if need_gray and g_small is not None:
             buf_gray[f_idx] = g_small
             if f_idx - 1 in valid_set:
                 _process_motion_frame(f_idx - 1)
@@ -298,15 +303,29 @@ def detect_puck_candidates_for_clip(
             for k in old_keys:
                 del buf_gray[k]
 
-        if run_highres_yolo and f_idx in valid_set:
-            yolo_batch_imgs.append(frame)
-            yolo_batch_fidxs.append(f_idx)
-            if len(yolo_batch_imgs) >= YOLO_BATCH:
-                _flush_yolo()
+        if run_highres_yolo and f_idx in valid_set and g_small is not None:
+            is_dup = (
+                prev_yolo_gray is not None
+                and prev_yolo_fi is not None
+                and float(np.mean(np.abs(g_small.astype(np.int16) - prev_yolo_gray.astype(np.int16)))) < 0.75
+            )
+            if is_dup and prev_yolo_fi is not None:
+                dup_yolo_links.append((f_idx, prev_yolo_fi))
+            else:
+                yolo_batch_imgs.append(frame)
+                yolo_batch_fidxs.append(f_idx)
+                prev_yolo_gray = g_small
+                prev_yolo_fi = f_idx
+                if len(yolo_batch_imgs) >= YOLO_BATCH:
+                    _flush_yolo()
 
         f_idx += 1
 
     _flush_yolo()
+    for dst_f, src_f in dup_yolo_links:
+        src_yolos = [dict(c) for c in candidates_by_frame.get(src_f, []) if c.get("source") == "yolo1280"]
+        if src_yolos:
+            candidates_by_frame[dst_f].extend(src_yolos)
     cap.release()
 
     # Cross-modal fusion: if a YOLO1280 detection and a 3-frame motion blob agree within 24px,

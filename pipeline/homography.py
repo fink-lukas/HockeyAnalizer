@@ -218,7 +218,7 @@ def compute_player_masked_camera_motion(
     cap = cv2.VideoCapture(str(video_path))
     img_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     img_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    scale = min(1.0, 960.0 / max(img_w, 1))
+    scale = min(1.0, 640.0 / max(img_w, 1))
     sw, sh = int(round(img_w * scale)), int(round(img_h * scale))
     S = np.diag([scale, scale, 1.0])
     S_inv = np.diag([1.0 / scale, 1.0 / scale, 1.0])
@@ -236,6 +236,7 @@ def compute_player_masked_camera_motion(
     prev_small_gray = None
     prev_hist = None
     prev_mask = None
+    fail_streak = 0
 
     f_idx = 0
     while True:
@@ -256,6 +257,7 @@ def compute_player_masked_camera_motion(
             if h_diff > hist_cut_thresh or l1_diff > l1_cut_thresh:
                 is_cut = True
                 scene_cuts.add(f_idx)
+                fail_streak = 0
 
         gray = cv2.cvtColor(cv2.resize(frame, (sw, sh)), cv2.COLOR_BGR2GRAY)
 
@@ -274,44 +276,44 @@ def compute_player_masked_camera_motion(
             valid_mask = cv2.bitwise_and(prev_mask, cur_mask)
             pts0 = cv2.goodFeaturesToTrack(
                 prev_gray,
-                maxCorners=600,
-                qualityLevel=0.01,
-                minDistance=12,
+                maxCorners=800,
+                qualityLevel=0.002,
+                minDistance=8,
                 mask=valid_mask,
                 blockSize=7,
             )
             motion_ok = False
-            if pts0 is not None and len(pts0) >= 24:
+            if pts0 is not None and len(pts0) >= 16:
                 pts1, st1, _ = cv2.calcOpticalFlowPyrLK(
-                    prev_gray, gray, pts0, None, winSize=(21, 21), maxLevel=4
+                    prev_gray, gray, pts0, None, winSize=(25, 25), maxLevel=4
                 )
                 if pts1 is not None and st1 is not None:
-                    # Forward-backward consistency check (< 0.75px round-trip error => sub-pixel static lock!)
+                    # Forward-backward consistency check (tolerant of motion blur during fast pans)
                     pts0_back, st2, _ = cv2.calcOpticalFlowPyrLK(
-                        gray, prev_gray, pts1, None, winSize=(21, 21), maxLevel=4
+                        gray, prev_gray, pts1, None, winSize=(25, 25), maxLevel=4
                     )
                     if pts0_back is not None and st2 is not None:
                         fb_err = np.linalg.norm(
                             pts0.reshape(-1, 2) - pts0_back.reshape(-1, 2), axis=1
                         )
-                        good = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < 0.8)
+                        good = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < 1.2)
                         p0 = pts0[good].reshape(-1, 2)
                         p1 = pts1[good].reshape(-1, 2)
                         # Also reject points landing inside current-frame player mask
-                        if len(p1) >= 20:
+                        if len(p1) >= 12:
                             ix = np.clip(np.round(p1[:, 0]).astype(int), 0, sw - 1)
                             iy = np.clip(np.round(p1[:, 1]).astype(int), 0, sh - 1)
                             keep = cur_mask[iy, ix] > 0
                             p0, p1 = p0[keep], p1[keep]
 
-                        if len(p0) >= 20:
+                        if len(p0) >= 12:
                             H_s, inl_mask = cv2.findHomography(
-                                p0, p1, method=cv2.USAC_MAGSAC, ransacReprojThreshold=1.5
+                                p0, p1, method=cv2.USAC_MAGSAC, ransacReprojThreshold=2.0
                             )
                             if H_s is not None and inl_mask is not None:
                                 n_inl = int(inl_mask.sum())
                                 inl_ratio = n_inl / len(p0)
-                                if n_inl >= 18 and inl_ratio >= 0.45:
+                                if n_inl >= 10 and inl_ratio >= 0.35:
                                     # Refine least-squares on inliers for sub-pixel smoothness
                                     inl_b = inl_mask.ravel().astype(bool)
                                     H_ref, _ = cv2.findHomography(p0[inl_b], p1[inl_b], method=0)
@@ -320,14 +322,34 @@ def compute_player_masked_camera_motion(
                                     # Sanity check: single-frame camera pan should be bounded
                                     test_c = project_points(H_s, np.array([[sw * 0.5, sh * 0.5]]))[0]
                                     shift = float(np.hypot(test_c[0] - sw * 0.5, test_c[1] - sh * 0.5))
-                                    if shift < sw * 0.14:
+                                    if shift < sw * 0.22:
                                         H_full = S_inv @ H_s @ S
                                         inter_M[f_idx - 1] = H_full / H_full[2, 2]
                                         motion_ok = True
 
-            # If flow completely collapsed between consecutive frames (inliers failed), mark a shot break
+            # Coarse FFT phase-correlation fallback for extreme neutral-zone pan blur (never break shot!)
             if not motion_ok:
-                scene_cuts.add(f_idx)
+                try:
+                    m_f = (valid_mask > 0).astype(np.float32)
+                    g0_f = prev_gray.astype(np.float32) * m_f
+                    g1_f = gray.astype(np.float32) * m_f
+                    (dx, dy), resp = cv2.phaseCorrelate(g0_f, g1_f)
+                    if resp >= 0.12 and math.hypot(dx, dy) < sw * 0.22:
+                        H_s = np.array([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)], [0.0, 0.0, 1.0]], dtype=np.float64)
+                        H_full = S_inv @ H_s @ S
+                        inter_M[f_idx - 1] = H_full / H_full[2, 2]
+                        motion_ok = True
+                except Exception:
+                    pass
+
+            if motion_ok:
+                fail_streak = 0
+            else:
+                fail_streak += 1
+                # Only treat sustained flow collapse (>= 4 frames) as an unrecoverable shot break;
+                # brief 1-3 frame blur gaps are smoothly bridged by SO(3) PTZ + SLERP!
+                if fail_streak >= 4:
+                    scene_cuts.add(f_idx)
 
         prev_gray = gray
         prev_small_gray = small_gray
@@ -523,7 +545,7 @@ def stabilize_homographies_globally(
                     fps=fps,
                     spec=spec,
                     known_tripod_pos=arena_tripod_pos,
-                    max_tripod_err_px=26.0,
+                    max_tripod_err_px=24.0 * max(img_w / 1920.0, 0.55),
                     anchor_weights=anc_w,
                 )
             else:
@@ -592,7 +614,7 @@ def stabilize_homographies_globally(
                     fps=fps,
                     spec=spec,
                     known_tripod_pos=arena_tripod_pos,
-                    max_tripod_err_px=26.0,
+                    max_tripod_err_px=24.0 * max(img_w / 1920.0, 0.55),
                     anchor_weights=anc_w,
                 )
                 if ptz_res is not None:
